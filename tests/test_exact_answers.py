@@ -1,0 +1,236 @@
+"""Exact-answer and refusal regression tests, run through the full pipeline on a fresh seed.
+
+Expected values are computed in plain Python from the seeded rows, without the catalog
+formulas, the join planner, or SQL aggregation, so a planner bug cannot hide in its own oracle.
+"""
+
+from collections import defaultdict
+from decimal import ROUND_HALF_UP, Decimal
+from itertools import combinations
+from pathlib import Path
+import duckdb
+import pytest
+from data.seed_data import SCHEMA_PATH, init_schema, seed_database
+from src.agent.pipeline import AegisPipeline, build_aegis_pipeline
+
+CATALOG_PATH = Path(__file__).resolve().parent.parent / "configs" / "semantic_catalog.yaml"
+TABLES = ("customers", "plans", "subscriptions", "invoices", "usage_events")
+
+# dimension -> (table, column)
+DIMENSIONS = {
+    "customer_tier": ("customers", "tier"),
+    "customer_status": ("customers", "status"),
+    "customer_name": ("customers", "name"),
+    "plan_name": ("plans", "name"),
+    "plan_tier": ("plans", "tier"),
+    "billing_interval": ("plans", "billing_interval"),
+    "subscription_status": ("subscriptions", "status"),
+    "invoice_status": ("invoices", "status"),
+    "event_type": ("usage_events", "event_type"),
+}
+
+
+def _churn(rows: list[dict]) -> Decimal:
+    canceled = sum(r["status"] == "canceled" for r in rows)
+    return (Decimal(canceled) * 100 / len(rows)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
+# metric -> (table, row predicate, aggregate)
+METRICS = {
+    "active_mrr": ("subscriptions", lambda r: r["status"] == "active", lambda rs: sum(r["mrr_amount"] for r in rs)),
+    "churn_rate": ("subscriptions", lambda r: True, _churn),
+    "total_revenue": ("invoices", lambda r: r["status"] == "paid", lambda rs: sum(r["amount_paid"] for r in rs)),
+    "outstanding_amount": (
+        "invoices",
+        lambda r: r["status"] == "open",
+        lambda rs: sum(r["amount_due"] - r["amount_paid"] for r in rs),
+    ),
+    "total_usage": ("usage_events", lambda r: True, lambda rs: sum(r["quantity"] for r in rs)),
+    "active_customer_count": ("customers", lambda r: r["status"] == "active", len),
+}
+
+# Tables holding exactly one row for each row of the metric's own table.
+SINGLE_VALUED = {
+    "customers": {"customers"},
+    "subscriptions": {"subscriptions", "customers", "plans"},
+    "invoices": {"invoices", "subscriptions", "customers", "plans"},
+    "usage_events": {"usage_events", "subscriptions", "customers", "plans"},
+}
+
+# Answerable in principle, but the planner picks a row-multiplying tree among equally short ones,
+# so these are refused until it plans joins from the metric's own table.
+PLANNER_LIMITATION = {("invoices", "customers", "subscriptions"), ("usage_events", "customers", "subscriptions")}
+
+
+@pytest.fixture(scope="module")
+def db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("exact") / "warehouse.duckdb"
+    conn = duckdb.connect(str(path))
+    try:
+        init_schema(conn, SCHEMA_PATH)
+        seed_database(conn)
+    finally:
+        conn.close()
+    return path
+
+
+@pytest.fixture(scope="module")
+def pipeline(db_path: Path) -> AegisPipeline:
+    return build_aegis_pipeline(CATALOG_PATH, db_path)
+
+
+@pytest.fixture(scope="module")
+def rows(db_path: Path) -> dict[str, list[dict]]:
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        out = {}
+        for table in TABLES:
+            cursor = conn.execute(f"SELECT * FROM {table}")
+            names = [c[0] for c in cursor.description]
+            out[table] = [dict(zip(names, r)) for r in cursor.fetchall()]
+        return out
+    finally:
+        conn.close()
+
+
+def expected(rows: dict[str, list[dict]], metric: str, dims: tuple[str, ...] = ()) -> dict[tuple, Decimal]:
+    """Aggregates one metric by following foreign keys from each of its own rows."""
+    by_id = {t: {r["id"]: r for r in rs} for t, rs in rows.items()}
+    table, keep, aggregate = METRICS[metric]
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for row in rows[table]:
+        if not keep(row):
+            continue
+        related = {table: row}
+        if "subscription_id" in row:
+            related["subscriptions"] = by_id["subscriptions"][row["subscription_id"]]
+        if "customer_id" in row:
+            related["customers"] = by_id["customers"][row["customer_id"]]
+        if "subscriptions" in related:
+            related["plans"] = by_id["plans"][related["subscriptions"]["plan_id"]]
+        groups[tuple(related[DIMENSIONS[d][0]][DIMENSIONS[d][1]] for d in dims)].append(row)
+    return {key: Decimal(str(aggregate(rs))) for key, rs in groups.items()}
+
+
+def answer(state: dict, metric: str, dims: tuple[str, ...] = ()) -> dict[tuple, Decimal]:
+    assert not state.get("refusal_reason"), state.get("refusal_reason")
+    assert not state.get("execution_error")
+    results = state["query_results"]
+    out = {tuple(r[d] for d in dims): Decimal(str(r[metric])) for r in results}
+    assert len(out) == len(results), "duplicate groups returned"
+    return out
+
+
+def assert_refused(state: dict, *fragments: str) -> None:
+    assert state.get("query_results") is None, f"returned {state['query_results']} instead of refusing"
+    assert state.get("formatted_sql") is None
+    reason = state.get("refusal_reason")
+    assert reason
+    for fragment in fragments:
+        assert fragment.lower() in reason.lower()
+
+
+def test_published_answers_match_the_fixture(rows: dict) -> None:
+    """Pins the oracle itself to the published figures."""
+    assert expected(rows, "active_mrr", ("customer_tier",)) == {
+        ("enterprise",): 5994, ("growth",): 756, ("starter",): 137,
+    }
+    assert expected(rows, "active_mrr") == {(): 6887}
+    assert expected(rows, "total_revenue") == {(): 123178}
+    assert expected(rows, "churn_rate") == {(): 30}
+
+
+@pytest.mark.parametrize(
+    ("question", "metric", "dims", "values"),
+    [
+        ("What is our active MRR broken down by customer tier?", "active_mrr", ("customer_tier",),
+         {("enterprise",): 5994, ("growth",): 756, ("starter",): 137}),
+        ("What is our active MRR?", "active_mrr", (), {(): 6887}),
+        ("What is our total revenue?", "total_revenue", (), {(): 123178}),
+        ("What is our subscription churn rate?", "churn_rate", (), {(): 30}),
+        ("How many active customers do we have?", "active_customer_count", (), {(): 13}),
+        ("Show active MRR for enterprise customers", "active_mrr", (), {(): 5994}),
+        ("Show active MRR for the growth tier", "active_mrr", (), {(): 756}),
+        ("Show MRR tier breakdown", "active_mrr", ("customer_tier",),
+         {("enterprise",): 5994, ("growth",): 756, ("starter",): 137}),
+    ],
+)
+def test_supported_questions_are_exact(
+    pipeline: AegisPipeline, question: str, metric: str, dims: tuple, values: dict
+) -> None:
+    assert answer(pipeline.run(question), metric, dims) == values
+
+
+@pytest.mark.parametrize("metric", METRICS)
+def test_every_metric_and_grouping_is_exact_or_refused(pipeline: AegisPipeline, rows: dict, metric: str) -> None:
+    """Sweeps each metric over 0, 1 and 2 dimensions, stating exactly which must be answered."""
+    grain = METRICS[metric][0]
+    for size in range(3):
+        for dims in combinations(DIMENSIONS, size):
+            question = f"Show {metric}" + (f" by {' and '.join(dims)}" if dims else "")
+            state = pipeline.run(question)
+            tables = {DIMENSIONS[d][0] for d in dims}
+            if tables <= SINGLE_VALUED[grain] and (grain, *sorted(tables)) not in PLANNER_LIMITATION:
+                assert answer(state, metric, dims) == expected(rows, metric, dims), question
+            else:
+                assert_refused(state, "more than once")
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Show active MRR and total revenue",
+        "Show active MRR and total revenue by customer tier",
+        "Show active MRR and churn rate",
+        "Show total revenue and outstanding balance",
+    ],
+)
+def test_incompatible_metrics_are_refused(pipeline: AegisPipeline, question: str) -> None:
+    assert_refused(pipeline.run(question), "separate")
+
+
+def test_row_multiplying_dimension_is_refused(pipeline: AegisPipeline) -> None:
+    assert_refused(pipeline.run("Show active MRR by invoice status"), "invoices", "more than once")
+
+
+@pytest.mark.parametrize(
+    ("question", "fragment"),
+    [
+        # Dates
+        ("What was our active MRR in March 2024?", "date"),
+        ("What is our total revenue this year?", "date"),
+        ("Show total revenue by month", "date"),
+        # Ranking
+        ("Top 3 customers by total revenue", "rank"),
+        ("Which customer tier has the highest active MRR?", "rank"),
+        # Growth is a trend here, not the Growth tier
+        ("What is our MRR growth this year?", "growth"),
+        ("Show MRR growth", "trend"),
+        ("Show MRR growth tier breakdown", "trend"),
+        # Tier comparisons
+        ("Compare active MRR for enterprise and starter customers", "by customer tier"),
+        ("Show active MRR for enterprise and starter customers", "by customer tier"),
+        ("Enterprise vs starter active MRR", "by customer tier"),
+        # Conditions that used to be dropped
+        ("Show active MRR for non-enterprise customers", "non"),
+        ("Show active MRR for customer Acme", "acme"),
+        ("Show active MRR by customer tier where MRR > 500", ">"),
+        ("Show average active MRR", "average"),
+        ("Show active MRR by region", "region"),
+        ("Show active MRR by customers", "customers"),
+        # Ambiguous wording
+        ("Show total revenue by status", "invoice_status"),
+        ("Show total revenue for enterprise by plan name", "enterprise customers"),
+        ("Show total revenue for growth plan", "growth"),
+        ("Show enterprise customer active MRR", "customer"),
+        ("Show active MRR by enterprise customers", "group"),
+        # Counts of things that have only a money metric
+        ("How many unpaid invoices do we have?", "count"),
+        # No metric
+        ("How many subscriptions were canceled?", "metric"),
+        ("Show customer tier", "metric"),
+        ("", "metric"),
+    ],
+)
+def test_unsupported_requests_are_refused(pipeline: AegisPipeline, question: str, fragment: str) -> None:
+    assert_refused(pipeline.run(question), fragment)

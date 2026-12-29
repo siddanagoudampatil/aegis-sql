@@ -12,6 +12,7 @@ import logging
 import re
 from typing import Any
 import duckdb
+from src.agent.guards import Span, check_metric_safety, check_request
 from src.agent.state import AegisState
 from src.exceptions import (
     ASTValidationError,
@@ -26,6 +27,17 @@ from src.utils.ast_parser import SQLGlotValidator
 
 logger = logging.getLogger("aegis_sql.agent.nodes")
 
+# 'growth' alone usually means a trend, so it must be followed by tier, customers or accounts
+TIER_FILTER = re.compile(
+    r"\b(?:(?:starter|enterprise)(?: tier)?(?: customers| accounts)?"
+    r"|growth(?: tier)?(?: customers| accounts)|growth tier)\b"
+)
+
+
+def _normalize(text: str) -> str:
+    """Lowercases text and reduces punctuation and whitespace to single spaces."""
+    return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+
 
 class SemanticResolverNode:
     """Resolves natural language queries into governed catalog metrics and dimensions."""
@@ -39,55 +51,57 @@ class SemanticResolverNode:
         logs = list(state.get("logs", []))
         logs.append(f"[SemanticResolver] Ingested user query: '{query}'")
 
-        query_normalized = query.lower()
-        # Remove non-alphanumeric characters for clean token matching
-        clean_text = re.sub(r"[^\w\s]", " ", query_normalized)
+        # Lowercase, drop punctuation, and collapse whitespace so phrases match reliably
+        clean_text = _normalize(query)
         tokens = set(clean_text.split())
 
         resolved_metrics: list[MetricDefinition] = []
         resolved_dimensions: list[DimensionDefinition] = []
         filter_predicates: list[str] = []
+        spans: list[Span] = []
 
         # Match Metrics and Dimensions by prioritizing longest multi-word phrase matches
         candidates = []
         for m in self.catalog.metrics.values():
-            terms = [m.name, m.display_name.lower()] + [a.lower() for a in m.aliases]
-            for term in set(terms):
+            for term in {_normalize(t) for t in [m.name, m.display_name, *m.aliases]}:
                 candidates.append((len(term), term, "metric", m))
 
         for d in self.catalog.dimensions.values():
-            terms = [d.name, d.display_name.lower(), d.column] + [a.lower() for a in d.aliases]
-            for term in set(terms):
+            for term in {_normalize(t) for t in [d.name, d.display_name, d.column, *d.aliases]}:
                 candidates.append((len(term), term, "dimension", d))
 
         candidates.sort(key=lambda x: x[0], reverse=True)
 
-        claimed_spans: list[tuple[int, int]] = []
-        matched_metric_names: set[str] = set()
-        matched_dim_names: set[str] = set()
+        def claim(start: int, end: int, kind: str) -> bool:
+            """Records a phrase unless it overlaps one that is already matched."""
+            if any(start < s.end and end > s.start for s in spans):
+                return False
+            spans.append(Span(start, end, kind, clean_text[start:end]))
+            return True
+
+        # Tier filters go first so that 'enterprise tier' is not also read as a grouping
+        tiers: list[str] = []
+        for match in TIER_FILTER.finditer(clean_text):
+            claim(match.start(), match.end(), "tier")
+            tier = match.group().split()[0]
+            if tier not in tiers:
+                tiers.append(tier)
 
         for _, term, kind, entity in candidates:
-            if kind == "metric" and entity.name in matched_metric_names:
-                continue
-            if kind == "dimension" and entity.name in matched_dim_names:
-                continue
-
             for match in re.finditer(rf"\b{re.escape(term)}\b", clean_text):
-                start, end = match.span()
-                # Suppress sub-tokens that overlap with already matched longer phrases
-                if any(not (end <= cs or start >= ce) for cs, ce in claimed_spans):
+                if not claim(match.start(), match.end(), kind):
                     continue
+                resolved = resolved_metrics if kind == "metric" else resolved_dimensions
+                if entity not in resolved:
+                    resolved.append(entity)
+                    logs.append(f"[SemanticResolver] Identified {kind}: {entity.name} ('{term}')")
 
-                claimed_spans.append((start, end))
-                if kind == "metric":
-                    matched_metric_names.add(entity.name)
-                    resolved_metrics.append(entity)
-                    logs.append(f"[SemanticResolver] Identified metric: {entity.name} ('{term}')")
-                else:
-                    matched_dim_names.add(entity.name)
-                    resolved_dimensions.append(entity)
-                    logs.append(f"[SemanticResolver] Identified dimension: {entity.name} ('{term}')")
-                break
+        # 'MRR growth tier ...' asks for a trend, not for the Growth tier
+        for span in [s for s in spans if s.kind == "tier" and s.text.startswith("growth")]:
+            if any(s.kind == "metric" and s.end + 1 == span.start for s in spans):
+                spans.remove(span)
+                if not any(s.kind == "tier" and s.text.startswith("growth") for s in spans):
+                    tiers.remove("growth")
 
         # Fallback heuristic: If no metrics matched, default to active_mrr if 'mrr' appears anywhere
         if not resolved_metrics and "mrr" in tokens:
@@ -96,11 +110,9 @@ class SemanticResolverNode:
                 resolved_metrics.append(mrr_metric)
                 logs.append("[SemanticResolver] Fallback matched 'mrr' -> active_mrr")
 
-        # Extract explicit tier filters if present in query text
-        for tier in ["starter", "growth", "enterprise"]:
-            if tier in tokens:
-                filter_predicates.append(f"customers.tier = '{tier}'")
-                logs.append(f"[SemanticResolver] Extracted filter: customers.tier = '{tier}'")
+        for tier in tiers:
+            filter_predicates.append(f"customers.tier = '{tier}'")
+            logs.append(f"[SemanticResolver] Extracted filter: customers.tier = '{tier}'")
 
         if not resolved_metrics:
             logger.warning("No metrics resolved from query: '%s'", query)
@@ -129,7 +141,15 @@ class SemanticResolverNode:
 
         logs.append(f"[SemanticResolver] Required warehouse tables: {required_tables}")
 
+        refusal = check_request(
+            query, clean_text, spans, resolved_metrics, resolved_dimensions, tiers, self.catalog
+        )
+        if refusal:
+            logger.warning("Refusing query: %s", refusal)
+            logs.append(f"[SemanticResolver] Refused: {refusal}")
+
         return {
+            "refusal_reason": refusal,
             "resolved_metrics": resolved_metrics,
             "resolved_dimensions": resolved_dimensions,
             "required_tables": required_tables,
@@ -159,6 +179,12 @@ class GraphPathNode:
             join_plan = self.schema_graph.resolve_join_path(required_tables, root_table=preferred_root)
             logs.append(f"[GraphPathNode] Discovered minimal join tree: {join_plan.path_description}")
             logger.info("Join path successfully resolved: %s", join_plan.path_description)
+
+            refusal = check_metric_safety(state.get("resolved_metrics", []), join_plan)
+            if refusal:
+                logger.warning("Refusing query: %s", refusal)
+                logs.append(f"[GraphPathNode] Refused: {refusal}")
+                return {"join_plan": None, "refusal_reason": refusal, "logs": logs}
             return {"join_plan": join_plan, "logs": logs}
         except (SchemaLinkError, Exception) as exc:
             logger.error("Relational join path resolution failed: %s", exc)

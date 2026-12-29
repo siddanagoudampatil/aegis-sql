@@ -9,16 +9,19 @@ import logging
 from pathlib import Path
 import sys
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
 
+from data.seed_data import DB_PATH, SCHEMA_PATH
 from src.agent.pipeline import build_aegis_pipeline
 from src.exceptions import AegisError
 
 # Structured engineering log format
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s - %(message)s"
 console = Console()
+CATALOG_PATH = Path(__file__).resolve().parent / "configs" / "semantic_catalog.yaml"
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -66,8 +69,13 @@ def run_query(
 
     console.print(Panel(f"[bold white]{query_str}[/bold white]", title="[bold blue]User Analytical Query[/bold blue]"))
 
-    # Ensure warehouse exists
+    # Only the bundled demo warehouse is seeded; a missing custom path is likely a typo
     if not db_path.is_file():
+        if db_path.resolve() != DB_PATH.resolve():
+            logger.error("DuckDB database file '%s' not found.", db_path)
+            console.print(f"\n[bold red]✖ Database Not Found:[/] {escape(str(db_path))}")
+            console.print("Check the --db path, or omit --db to use the bundled demo warehouse.")
+            return 1
         logger.warning("DuckDB database file '%s' not found. Seeding now...", db_path)
         from data.seed_data import main as seed_main
         seed_main()
@@ -94,6 +102,11 @@ def run_query(
         metric_names = [m.name for m in metrics]
         dim_names = [d.name for d in dims]
         logger.info("Semantic Resolution: Metrics=%s, Dimensions=%s", metric_names, dim_names)
+
+        refusal = state.get("refusal_reason")
+        if refusal:
+            console.print(f"\n[bold yellow]✖ Cannot Answer Safely:[/] {escape(refusal)}")
+            return 1
 
         # 2. Identified Join Path Display
         if join_plan:
@@ -151,20 +164,20 @@ def main() -> None:
         "--catalog",
         "-c",
         type=Path,
-        default=Path("configs/semantic_catalog.yaml"),
+        default=CATALOG_PATH,
         help="Path to declarative semantic catalog YAML file.",
     )
     parser.add_argument(
         "--db",
         "-d",
         type=Path,
-        default=Path("data/warehouse.duckdb"),
+        default=DB_PATH,
         help="Path to DuckDB warehouse database file.",
     )
     parser.add_argument(
         "--ddl",
         type=Path,
-        default=Path("data/schema.sql"),
+        default=SCHEMA_PATH,
         help="Path to SQL DDL schema file.",
     )
     parser.add_argument(

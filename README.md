@@ -129,9 +129,9 @@ The DuckDB operational warehouse schema models a real-world multi-tenant B2B Saa
 python3 -m venv .venv
 source .venv/bin/activate
 
-# Install dependencies
+# Install the package, the aegis-sql command, and the test dependencies
 pip install --upgrade pip
-pip install -e .
+pip install -e ".[dev]"
 ```
 
 ### 2. Seed the DuckDB Warehouse
@@ -167,8 +167,11 @@ pytest tests/ -v
 Run analytical queries against the warehouse:
 
 ```bash
-python main.py --query "What is our active MRR broken down by customer tier?"
+aegis-sql --query "What is our active MRR broken down by customer tier?"
 ```
+
+The command works from any directory (`python main.py` is equivalent from the repo root). Without `--db` it uses the
+bundled demo warehouse, seeding it on first use. A `--db` path that does not exist is an error; it is never seeded.
 
 Sample CLI output:
 
@@ -182,22 +185,53 @@ SELECT
 FROM customers
 INNER JOIN subscriptions
   ON customers.id = subscriptions.customer_id
+INNER JOIN plans
+  ON subscriptions.plan_id = plans.id
 WHERE
   subscriptions.status = 'active'
 GROUP BY
   customers.tier
 ORDER BY
-  active_mrr DESC;
+  active_mrr DESC
 
 ✔ Database Results:
 ┏━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┓
 ┃ customer_tier ┃ active_mrr ┃
 ┡━━━━━━━━━━━━━━━╇━━━━━━━━━━━━┩
-│ enterprise    │   5,994.00 │
+│ enterprise    │    5994.00 │
+├───────────────┼────────────┤
 │ growth        │     756.00 │
-│ starter       │     186.00 │
+├───────────────┼────────────┤
+│ starter       │     137.00 │
 └───────────────┴────────────┘
 ```
+
+(Log lines, SQL line numbers, and the table title are omitted.)
+
+### 5. Supported Questions
+
+Questions are matched against phrases in `configs/semantic_catalog.yaml`; this is not general language understanding.
+Every word must be a catalog phrase, a tier filter, or known filler (`src/agent/guards.py`). Otherwise the engine refuses
+with a reason, returns no result, and the CLI exits with status 1.
+
+| Pattern | Example |
+| :-- | :-- |
+| One metric | `What is our total revenue?` |
+| Metric by one or more dimensions | `Show active MRR by customer tier and plan name` |
+| Metric for one customer tier | `Show active MRR for enterprise customers` |
+| Count, for count metrics only | `How many active customers do we have?` |
+
+Write dimensions after `by`, `per`, `across`, or `each`, in the singular form used in the catalog. A tier word always means
+the customer's tier, not the plan's; `growth` must be written `growth customers`, `growth accounts`, or `growth tier`.
+
+Refused for now:
+
+- Dates and periods, ranking and limits, growth and trends, comparisons (including two tiers), and other conditions.
+- Several metrics that use different tables or filters, such as MRR with revenue or churn.
+- Groupings whose join could count a metric's rows more than once, such as MRR by invoice status or active customers by
+  plan. Revenue, outstanding balance, or usage by a customer dimension *and* subscription status is also refused,
+  because the planner currently picks an unsafe join path for it.
+- Ambiguous column names such as `status`, and questions with no metric.
 
 ---
 
@@ -229,6 +263,7 @@ aegis-sql/
 │   ├── agent/                  # LangGraph Workflow Layer
 │   │   ├── __init__.py
 │   │   ├── state.py            # AegisState TypedDict definition
+│   │   ├── guards.py           # Refuses questions that cannot be answered exactly
 │   │   ├── nodes.py            # Resolver, Pathfinder, SQLGen, Validator, Sandbox
 │   │   └── pipeline.py         # StateGraph assembly & conditional compilation
 │   └── utils/                  # AST Sandboxing & Transpilation
@@ -238,5 +273,7 @@ aegis-sql/
     ├── test_semantic_loader.py # Semantic catalog unit tests
     ├── test_schema_graph.py    # Topological join resolution tests
     ├── test_ast_parser.py      # AST sandbox & security boundary tests
-    └── test_pipeline_e2e.py    # End-to-end integration tests
+    ├── test_pipeline_e2e.py    # End-to-end integration tests
+    ├── test_exact_answers.py   # Exact-answer and refusal regression tests
+    └── test_cli.py             # CLI paths, exit codes, and missing databases
 ```

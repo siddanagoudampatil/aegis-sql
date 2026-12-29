@@ -29,11 +29,18 @@ dev = [
 ]
 
 [project.scripts]
-aegis-sql = "main:cli"
+aegis-sql = "main:main"
+
+[tool.setuptools]
+py-modules = ["main"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src*", "data*"]
+include = ["src*", "data*", "configs*"]
+
+[tool.setuptools.package-data]
+configs = ["*.yaml"]
+data = ["*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

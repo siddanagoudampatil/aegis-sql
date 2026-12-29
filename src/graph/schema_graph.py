@@ -34,6 +34,28 @@ class JoinPlan:
     join_clauses: list[JoinClause] = field(default_factory=list)
     tables_in_plan: list[str] = field(default_factory=list)
     path_description: str = ""
+    relations: list[ForeignKeyRelation] = field(default_factory=list)
+    ambiguous_joins: list[str] = field(default_factory=list)
+
+    def multiplying_tables(self, grain_table: str) -> list[str]:
+        """Lists joined tables that can repeat rows of `grain_table`.
+
+        Following a foreign key to the table it references keeps one row per source row;
+        following it backwards can match many. Returns the first such table on each branch.
+        """
+        multiplying: list[str] = []
+        visited = {grain_table}
+        queue: deque[str] = deque([grain_table])
+        while queue:
+            current = queue.popleft()
+            for fk in self.relations:
+                if fk.from_table == current and fk.to_table not in visited:
+                    visited.add(fk.to_table)
+                    queue.append(fk.to_table)
+                elif fk.to_table == current and fk.from_table not in visited:
+                    visited.add(fk.from_table)
+                    multiplying.append(fk.from_table)
+        return multiplying
 
     def render_from_clause(self) -> str:
         """Renders the FROM and JOIN clauses for a SQL statement."""
@@ -192,6 +214,8 @@ class SchemaGraph:
         visited = {base_table}
         bfs_queue: deque[str] = deque([base_table])
         path_sequence: list[str] = [base_table]
+        relations: list[ForeignKeyRelation] = []
+        ambiguous_joins: list[str] = []
 
         while bfs_queue:
             parent = bfs_queue.popleft()
@@ -205,6 +229,11 @@ class SchemaGraph:
                     on_condition = self._build_on_condition(parent, child)
                     join_clauses.append(JoinClause(table=child, on_condition=on_condition))
 
+                    fks = self.graph[parent][child]["fks"]
+                    relations.append(fks[0])
+                    if len(fks) > 1:
+                        ambiguous_joins.append(f"{parent} and {child}")
+
         path_desc = " -> ".join(path_sequence)
         logger.info("Resolved minimal join tree: %s", path_desc)
 
@@ -213,6 +242,8 @@ class SchemaGraph:
             join_clauses=join_clauses,
             tables_in_plan=path_sequence,
             path_description=path_desc,
+            relations=relations,
+            ambiguous_joins=ambiguous_joins,
         )
 
     def _build_on_condition(self, tbl_a: str, tbl_b: str) -> str:

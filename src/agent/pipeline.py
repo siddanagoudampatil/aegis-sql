@@ -54,10 +54,16 @@ class AegisPipeline:
         )
         workflow.add_node("sandbox_executor", SandboxExecutorNode(self.db_path))
 
-        # 2. Define standard linear transitions
+        # 2. Define linear transitions; a refusal ends the run before any SQL exists
+        def unless_refused(next_node: str) -> Any:
+            return lambda state: END if state.get("refusal_reason") else next_node
+
         workflow.set_entry_point("semantic_resolver")
-        workflow.add_edge("semantic_resolver", "graph_pathfinder")
-        workflow.add_edge("graph_pathfinder", "sql_generator")
+        for node, next_node in (
+            ("semantic_resolver", "graph_pathfinder"),
+            ("graph_pathfinder", "sql_generator"),
+        ):
+            workflow.add_conditional_edges(node, unless_refused(next_node), {next_node: next_node, END: END})
         workflow.add_edge("sql_generator", "ast_validator")
 
         # 3. Define conditional transition based on AST verification outcome
@@ -89,6 +95,7 @@ class AegisPipeline:
 
         Returns:
             Terminal AegisState containing resolved metrics, join path, SQL, and query results.
+            If `refusal_reason` is set, the question was not answered and there is no SQL or result.
         """
         initial_state: AegisState = {
             "user_query": user_query,

@@ -21,6 +21,9 @@ class AegisState(TypedDict, total=False):
     required_tables: list[str]
     filter_predicates: list[str]
 
+    # Why the question cannot be answered safely; set instead of any SQL or results
+    refusal_reason: Optional[str]
+
     # Relational graph resolution outputs
     join_plan: Optional[JoinPlan]
 
