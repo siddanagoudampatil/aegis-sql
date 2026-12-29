@@ -219,15 +219,23 @@ with a reason, returns no result, and the CLI exits with status 1.
 | One metric | `What is our total revenue?` |
 | Metric by one or more dimensions | `Show active MRR by customer tier and plan name` |
 | Metric for one customer tier | `Show active MRR for enterprise customers` |
+| Several metrics, as totals | `Show active MRR and churn rate` |
+| Several metrics by customer tier | `Show active MRR and total revenue by customer tier` |
 | Count, for count metrics only | `How many active customers do we have?` |
 
 Write dimensions after `by`, `per`, `across`, or `each`, in the singular form used in the catalog. A tier word always means
 the customer's tier, not the plan's; `growth` must be written `growth customers`, `growth accounts`, or `growth tier`.
 
+With several metrics, each is aggregated in its own subquery, with its own joins and filters, before the results are
+merged. A tier found by only one metric is kept.
+
+A sum or rate with no matching rows is `NULL`, not 0; a count with no matching rows is 0. When grouping, a group with no
+rows for a metric is left out, or shows `NULL` (counts included) if another metric in the question has that group.
+
 Refused for now:
 
 - Dates and periods, ranking and limits, growth and trends, comparisons (including two tiers), and other conditions.
-- Several metrics that use different tables or filters, such as MRR with revenue or churn.
+- Several metrics with any other grouping, or filtered to one tier.
 - Groupings whose join could count a metric's rows more than once, such as MRR by invoice status or active customers by
   plan. Revenue, outstanding balance, or usage by a customer dimension *and* subscription status is also refused,
   because the planner currently picks an unsafe join path for it.

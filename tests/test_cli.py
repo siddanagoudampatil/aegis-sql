@@ -40,10 +40,20 @@ def test_answers_from_any_directory(
 def test_refusal_prints_reason_and_fails(
     monkeypatch: pytest.MonkeyPatch, seeded_db: Path, capsys: pytest.CaptureFixture
 ) -> None:
-    assert run_cli(monkeypatch, "--db", str(seeded_db), "-q", "Show active MRR and total revenue") == 1
+    assert run_cli(monkeypatch, "--db", str(seeded_db), "-q", "Show active MRR by invoice status") == 1
     out = capsys.readouterr().out
     assert "Cannot Answer Safely" in out
     assert "Database Results" not in out
+
+
+def test_several_metrics_show_a_path_for_each(
+    monkeypatch: pytest.MonkeyPatch, seeded_db: Path, capsys: pytest.CaptureFixture
+) -> None:
+    assert run_cli(monkeypatch, "--db", str(seeded_db), "-q", "Show active MRR and total revenue") == 0
+    out = capsys.readouterr().out
+    assert "active_mrr: subscriptions -> plans" in out
+    assert "total_revenue: invoices" in out
+    assert "6887.00" in out and "123178.00" in out
 
 
 def test_missing_custom_db_is_reported_without_seeding(

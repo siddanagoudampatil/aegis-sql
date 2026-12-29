@@ -103,6 +103,7 @@ class AegisPipeline:
             "resolved_dimensions": [],
             "required_tables": [],
             "filter_predicates": [],
+            "metric_plans": [],
             "logs": [],
         }
         return self.app.invoke(initial_state)

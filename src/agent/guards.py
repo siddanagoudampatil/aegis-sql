@@ -2,8 +2,9 @@
 
 `check_request` runs after phrase matching: every word must be matched by the catalog, be a
 tier filter, or be known filler. Anything else may change the meaning, so it is not ignored.
+`check_metric_combination` limits which requests may use several metrics.
 `check_metric_safety` runs after join planning: it rejects plans that would change a metric.
-Both return a user-facing reason, or None when the request is safe.
+All return a user-facing reason, or None when the request is safe.
 """
 
 import re
@@ -131,15 +132,20 @@ def check_request(
     return " ".join(dict.fromkeys(reasons)) or None
 
 
+def check_metric_combination(dimensions: list[DimensionDefinition], filter_predicates: list[str]) -> str | None:
+    """Explains why several metrics cannot be combined for this request, or returns None if they can."""
+    if filter_predicates:
+        return "Several metrics cannot be filtered by tier yet; group them 'by customer tier' instead."
+    if any((d.table, d.column) != ("customers", "tier") for d in dimensions):
+        return (
+            "Several metrics can only be totaled or grouped by customer tier. "
+            "Ask for each metric in a separate question to use other groupings."
+        )
+    return None
+
+
 def check_metric_safety(metrics: list[MetricDefinition], plan: JoinPlan) -> str | None:
     """Explains why a join plan would change a metric's value, or returns None if it is safe."""
-    if len({(m.target_table, m.filter) for m in metrics}) > 1:
-        names = " and ".join(m.name for m in metrics)
-        return (
-            f"{names} use different tables or filters, so one combined query would change their values. "
-            "Ask for each metric in a separate question."
-        )
-
     if plan.ambiguous_joins:
         return f"More than one foreign key links {', '.join(plan.ambiguous_joins)}, so the join is ambiguous."
 

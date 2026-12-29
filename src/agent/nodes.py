@@ -12,7 +12,7 @@ import logging
 import re
 from typing import Any
 import duckdb
-from src.agent.guards import Span, check_metric_safety, check_request
+from src.agent.guards import Span, check_metric_combination, check_metric_safety, check_request
 from src.agent.state import AegisState
 from src.exceptions import (
     ASTValidationError,
@@ -37,6 +37,20 @@ TIER_FILTER = re.compile(
 def _normalize(text: str) -> str:
     """Lowercases text and reduces punctuation and whitespace to single spaces."""
     return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+
+
+def _required_tables(
+    metrics: list[MetricDefinition],
+    dimensions: list[DimensionDefinition],
+    filter_predicates: list[str],
+) -> list[str]:
+    """Lists the tables needed by metrics, their join hints, dimensions, and filters, in that order."""
+    tables: list[str] = []
+    for metric in metrics:
+        tables += [metric.target_table, *metric.join_hints]
+    tables += [d.table for d in dimensions]
+    tables += [f.split(".")[0] for f in filter_predicates]
+    return list(dict.fromkeys(t.lower() for t in tables))
 
 
 class SemanticResolverNode:
@@ -119,25 +133,7 @@ class SemanticResolverNode:
             logs.append("[SemanticResolver] Warning: No metric identified in user query.")
 
         # 3. Determine all required tables across metrics, dimensions, and join hints
-        required_tables: list[str] = []
-        for m in resolved_metrics:
-            tbl = m.target_table.lower()
-            if tbl not in required_tables:
-                required_tables.append(tbl)
-            for hint in m.join_hints:
-                h_tbl = hint.lower()
-                if h_tbl not in required_tables:
-                    required_tables.append(h_tbl)
-
-        for d in resolved_dimensions:
-            tbl = d.table.lower()
-            if tbl not in required_tables:
-                required_tables.append(tbl)
-
-        for f in filter_predicates:
-            tbl = f.split(".")[0].lower()
-            if tbl not in required_tables:
-                required_tables.append(tbl)
+        required_tables = _required_tables(resolved_metrics, resolved_dimensions, filter_predicates)
 
         logs.append(f"[SemanticResolver] Required warehouse tables: {required_tables}")
 
@@ -173,19 +169,41 @@ class GraphPathNode:
             logs.append("[GraphPathNode] Error: No tables requested for join resolution.")
             return {"join_plan": None, "logs": logs}
 
-        try:
-            # We prefer anchoring on customers table if present, else first required table
-            preferred_root = "customers" if "customers" in required_tables else required_tables[0]
-            join_plan = self.schema_graph.resolve_join_path(required_tables, root_table=preferred_root)
-            logs.append(f"[GraphPathNode] Discovered minimal join tree: {join_plan.path_description}")
-            logger.info("Join path successfully resolved: %s", join_plan.path_description)
+        metrics = state.get("resolved_metrics", [])
+        dimensions = state.get("resolved_dimensions", [])
+        filters = state.get("filter_predicates", [])
 
-            refusal = check_metric_safety(state.get("resolved_metrics", []), join_plan)
+        def refuse(reason: str) -> dict[str, Any]:
+            logger.warning("Refusing query: %s", reason)
+            logs.append(f"[GraphPathNode] Refused: {reason}")
+            return {"join_plan": None, "metric_plans": [], "refusal_reason": reason, "logs": logs}
+
+        # Several metrics are planned one by one so that no metric's joins affect another
+        if len(metrics) > 1:
+            refusal = check_metric_combination(dimensions, filters)
             if refusal:
-                logger.warning("Refusing query: %s", refusal)
-                logs.append(f"[GraphPathNode] Refused: {refusal}")
-                return {"join_plan": None, "refusal_reason": refusal, "logs": logs}
-            return {"join_plan": join_plan, "logs": logs}
+                return refuse(refusal)
+            requests = [([m], _required_tables([m], dimensions, filters)) for m in metrics]
+        else:
+            requests = [(metrics, required_tables)]
+
+        try:
+            plans: list[JoinPlan] = []
+            for planned_metrics, tables in requests:
+                # We prefer anchoring on customers table if present, else first required table
+                preferred_root = "customers" if "customers" in tables else tables[0]
+                plan = self.schema_graph.resolve_join_path(tables, root_table=preferred_root)
+                logs.append(f"[GraphPathNode] Discovered minimal join tree: {plan.path_description}")
+                logger.info("Join path successfully resolved: %s", plan.path_description)
+
+                refusal = check_metric_safety(planned_metrics, plan)
+                if refusal:
+                    return refuse(refusal)
+                plans.append(plan)
+
+            if len(metrics) > 1:
+                return {"join_plan": None, "metric_plans": plans, "logs": logs}
+            return {"join_plan": plans[0], "logs": logs}
         except (SchemaLinkError, Exception) as exc:
             logger.error("Relational join path resolution failed: %s", exc)
             logs.append(f"[GraphPathNode] Resolution error: {exc}")
@@ -201,6 +219,12 @@ class SQLGeneratorNode:
         join_plan: JoinPlan | None = state.get("join_plan")
         filter_predicates = state.get("filter_predicates", [])
         logs = list(state.get("logs", []))
+
+        if len(metrics) > 1 and state.get("metric_plans"):
+            generated_sql = self._combine_metrics(metrics, dimensions, state["metric_plans"], filter_predicates)
+            logs.append(f"[SQLGenerator] Generated SQL combining {len(metrics)} separately aggregated metrics.")
+            logger.debug("Generated SQL:\n%s", generated_sql)
+            return {"generated_sql": generated_sql, "logs": logs}
 
         if not join_plan:
             logs.append("[SQLGenerator] Cannot generate SQL: missing join plan.")
@@ -254,6 +278,39 @@ class SQLGeneratorNode:
         logger.debug("Generated SQL:\n%s", generated_sql)
 
         return {"generated_sql": generated_sql, "logs": logs}
+
+    @staticmethod
+    def _combine_metrics(
+        metrics: list[MetricDefinition],
+        dimensions: list[DimensionDefinition],
+        plans: list[JoinPlan],
+        filter_predicates: list[str],
+    ) -> str:
+        """Aggregates each metric in its own subquery, then merges the results by group.
+
+        Each subquery fills one metric column and leaves the others NULL. Stacking them and
+        taking MAX per group picks out that single value, so a group found by only one metric
+        is kept, with NULL for the metrics that have no rows there.
+        """
+        subqueries: list[str] = []
+        for metric, plan in zip(metrics, plans):
+            columns = [f"{d.table}.{d.column} AS {d.name}" for d in dimensions]
+            columns += [f"{m.formula if m is metric else 'NULL'} AS {m.name}" for m in metrics]
+            sql = f"SELECT {', '.join(columns)}\n{plan.render_from_clause()}"
+            conditions = ([metric.filter] if metric.filter else []) + filter_predicates
+            if conditions:
+                sql += f"\nWHERE {' AND '.join(conditions)}"
+            if dimensions:
+                sql += f"\nGROUP BY {', '.join(f'{d.table}.{d.column}' for d in dimensions)}"
+            subqueries.append(sql)
+
+        groups = [f"per_metric.{d.name}" for d in dimensions]
+        columns = groups + [f"MAX(per_metric.{m.name}) AS {m.name}" for m in metrics]
+        stacked = "\nUNION ALL\n".join(subqueries)
+        sql = f"SELECT {', '.join(columns)}\nFROM (\n{stacked}\n) AS per_metric"
+        if groups:
+            sql += f"\nGROUP BY {', '.join(groups)}\nORDER BY {metrics[0].name} DESC NULLS LAST, {', '.join(groups)}"
+        return sql + ";"
 
 
 class ASTValidatorNode:

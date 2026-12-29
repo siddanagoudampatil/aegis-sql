@@ -177,16 +177,103 @@ def test_every_metric_and_grouping_is_exact_or_refused(pipeline: AegisPipeline, 
 
 
 @pytest.mark.parametrize(
-    "question",
+    ("question", "metrics", "dims", "values"),
     [
-        "Show active MRR and total revenue",
-        "Show active MRR and total revenue by customer tier",
-        "Show active MRR and churn rate",
-        "Show total revenue and outstanding balance",
+        ("Show active MRR and total revenue", ("active_mrr", "total_revenue"), (), {(): (6887, 123178)}),
+        ("Show active MRR and churn rate", ("active_mrr", "churn_rate"), (), {(): (6887, 30)}),
+        ("Show total revenue and outstanding balance", ("total_revenue", "outstanding_amount"), (),
+         {(): (123178, 695)}),
+        ("Show active MRR and total revenue by customer tier", ("active_mrr", "total_revenue"), ("customer_tier",),
+         {("enterprise",): (5994, 118815), ("growth",): (756, 3699), ("starter",): (137, 664)}),
     ],
 )
-def test_incompatible_metrics_are_refused(pipeline: AegisPipeline, question: str) -> None:
-    assert_refused(pipeline.run(question), "separate")
+def test_supported_metric_combinations_are_exact(
+    pipeline: AegisPipeline, rows: dict, question: str, metrics: tuple, dims: tuple, values: dict
+) -> None:
+    state = pipeline.run(question)
+    for i, metric in enumerate(metrics):
+        figures = {key: value[i] for key, value in values.items()}
+        assert expected(rows, metric, dims) == figures
+        assert answer(state, metric, dims) == figures
+
+
+@pytest.mark.parametrize("dims", [(), ("customer_tier",)])
+def test_every_metric_combination_matches_the_fixture(pipeline: AegisPipeline, rows: dict, dims: tuple) -> None:
+    """Sweeps all 57 combinations of two or more metrics."""
+    for size in range(2, len(METRICS) + 1):
+        for metrics in combinations(METRICS, size):
+            state = pipeline.run(f"Show {' and '.join(metrics)}" + (" by customer tier" if dims else ""))
+            assert not state.get("refusal_reason"), state.get("refusal_reason")
+            results = {tuple(r[d] for d in dims): r for r in state["query_results"]}
+            assert len(results) == len(state["query_results"])
+            oracle = {m: expected(rows, m, dims) for m in metrics}
+            assert set(results) == set().union(*oracle.values()), metrics
+            for key, row in results.items():
+                for m in metrics:
+                    actual = None if row[m] is None else Decimal(str(row[m]))
+                    assert actual == oracle[m].get(key), (metrics, key, m)
+
+
+@pytest.fixture
+def sparse_pipeline(tmp_path: Path) -> AegisPipeline:
+    """Growth has only MRR, starter only revenue, enterprise neither."""
+    path = tmp_path / "sparse.duckdb"
+    conn = duckdb.connect(str(path))
+    try:
+        init_schema(conn, SCHEMA_PATH)
+        conn.execute("""
+            INSERT INTO plans VALUES ('p', 'Plan', 'growth', 10, 'monthly', NULL);
+            INSERT INTO customers (id, name, email, tier, status) VALUES
+                ('g', 'G', 'g@example.com', 'growth', 'churned'),
+                ('s', 'S', 's@example.com', 'starter', 'churned'),
+                ('e', 'E', 'e@example.com', 'enterprise', 'churned');
+            INSERT INTO subscriptions VALUES
+                ('sg', 'g', 'p', 'active', 10, '2024-01-01', NULL, '2024-01-01', '2024-02-01'),
+                ('ss', 's', 'p', 'canceled', 20, '2024-01-01', NULL, '2024-01-01', '2024-02-01');
+            INSERT INTO invoices (id, subscription_id, customer_id, amount_due, amount_paid, status, due_date) VALUES
+                ('is', 'ss', 's', 20, 20, 'paid', '2024-01-15');
+        """)
+    finally:
+        conn.close()
+    return build_aegis_pipeline(CATALOG_PATH, path)
+
+
+@pytest.mark.parametrize("question", ["Show MRR and revenue by customer tier", "Show revenue and MRR by customer tier"])
+def test_tier_present_in_one_metric_is_kept(sparse_pipeline: AegisPipeline, question: str) -> None:
+    results = sparse_pipeline.run(question)["query_results"]
+    assert len(results) == 2
+    assert {r["customer_tier"]: (r["active_mrr"], r["total_revenue"]) for r in results} == {
+        "growth": (10, None),
+        "starter": (None, 20),
+    }
+
+
+def test_empty_metrics_keep_single_metric_null_behavior(sparse_pipeline: AegisPipeline) -> None:
+    """Sums over no rows are NULL and counts are 0, whether asked alone or together."""
+    metrics = ("active_mrr", "outstanding_amount", "active_customer_count")
+    alone = {m: sparse_pipeline.run(f"Show {m}")["query_results"][0][m] for m in metrics}
+    assert alone == {"active_mrr": 10, "outstanding_amount": None, "active_customer_count": 0}
+    assert sparse_pipeline.run(f"Show {' and '.join(metrics)}")["query_results"] == [alone]
+
+
+@pytest.mark.parametrize(
+    ("question", "fragment"),
+    [
+        ("Show active MRR and total revenue by invoice status", "customer tier"),
+        ("Show active MRR and total revenue by plan name", "customer tier"),
+        ("Show active MRR and churn rate by subscription status", "customer tier"),
+        ("Show active MRR and total revenue by customer tier and plan name", "customer tier"),
+        ("Show active MRR and total revenue by customer tier and subscription status", "customer tier"),
+        ("Show active MRR and total revenue for enterprise customers", "filtered"),
+        ("Show active MRR and total revenue in 2024", "date"),
+    ],
+)
+def test_unsupported_metric_combinations_are_refused(pipeline: AegisPipeline, question: str, fragment: str) -> None:
+    assert_refused(pipeline.run(question), fragment)
+
+
+def test_revenue_by_tier_and_subscription_status_is_refused(pipeline: AegisPipeline) -> None:
+    assert_refused(pipeline.run("Show total revenue by customer tier and subscription status"), "more than once")
 
 
 def test_row_multiplying_dimension_is_refused(pipeline: AegisPipeline) -> None:

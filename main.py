@@ -113,6 +113,11 @@ def run_query(
             path_desc = join_plan.path_description
             logger.info("Identified join path: %s", path_desc)
             console.print(f"\n[bold green]✔ Identified Join Path:[/] [bold cyan]{path_desc}[/bold cyan]")
+        elif state.get("metric_plans"):
+            console.print("\n[bold green]✔ Identified Join Paths:[/]")
+            for metric, plan in zip(metrics, state["metric_plans"]):
+                logger.info("Identified join path for %s: %s", metric.name, plan.path_description)
+                console.print(f"  {metric.name}: [bold cyan]{plan.path_description}[/bold cyan]")
         else:
             logger.warning("No relational join path could be identified.")
 

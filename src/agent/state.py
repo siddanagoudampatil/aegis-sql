@@ -26,6 +26,8 @@ class AegisState(TypedDict, total=False):
 
     # Relational graph resolution outputs
     join_plan: Optional[JoinPlan]
+    # One plan per resolved metric, in order; used instead of join_plan for several metrics
+    metric_plans: list[JoinPlan]
 
     # SQL generation outputs
     generated_sql: Optional[str]
