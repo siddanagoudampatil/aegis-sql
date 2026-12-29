@@ -13,6 +13,7 @@ import re
 from typing import Any
 import duckdb
 from src.agent.guards import Span, check_metric_combination, check_metric_safety, check_request
+from src.agent.request import CustomerTierFilter, QueryRequest
 from src.agent.state import AegisState
 from src.exceptions import (
     ASTValidationError,
@@ -143,8 +144,16 @@ class SemanticResolverNode:
         if refusal:
             logger.warning("Refusing query: %s", refusal)
             logs.append(f"[SemanticResolver] Refused: {refusal}")
+            request = None
+        else:
+            request = QueryRequest(
+                metrics=[m.name for m in resolved_metrics],
+                dimensions=[d.name for d in resolved_dimensions],
+                filters=[CustomerTierFilter(tier=t) for t in tiers],
+            )
 
         return {
+            "request": request,
             "refusal_reason": refusal,
             "resolved_metrics": resolved_metrics,
             "resolved_dimensions": resolved_dimensions,
@@ -155,48 +164,46 @@ class SemanticResolverNode:
 
 
 class GraphPathNode:
-    """Computes the minimal join tree across all required warehouse tables."""
+    """Computes a minimal, safe join tree for each metric in the request."""
 
-    def __init__(self, schema_graph: SchemaGraph) -> None:
+    def __init__(self, schema_graph: SchemaGraph, catalog: SemanticCatalog) -> None:
         self.schema_graph = schema_graph
+        self.catalog = catalog
 
     def __call__(self, state: AegisState) -> dict[str, Any]:
-        required_tables = state.get("required_tables", [])
+        request = state.get("request")
         logs = list(state.get("logs", []))
 
-        if not required_tables:
-            logger.error("GraphPathNode received empty table requirements.")
-            logs.append("[GraphPathNode] Error: No tables requested for join resolution.")
+        if request is None:
+            logger.error("GraphPathNode received no query request.")
+            logs.append("[GraphPathNode] Error: No query request to plan.")
             return {"join_plan": None, "logs": logs}
 
-        metrics = state.get("resolved_metrics", [])
-        dimensions = state.get("resolved_dimensions", [])
-        filters = state.get("filter_predicates", [])
+        metrics = request.metric_definitions(self.catalog)
+        dimensions = request.dimension_definitions(self.catalog)
 
         def refuse(reason: str) -> dict[str, Any]:
             logger.warning("Refusing query: %s", reason)
             logs.append(f"[GraphPathNode] Refused: {reason}")
             return {"join_plan": None, "metric_plans": [], "refusal_reason": reason, "logs": logs}
 
-        # Several metrics are planned one by one so that no metric's joins affect another
         if len(metrics) > 1:
-            refusal = check_metric_combination(dimensions, filters)
+            refusal = check_metric_combination(dimensions, request.filter_predicates)
             if refusal:
                 return refuse(refusal)
-            requests = [([m], _required_tables([m], dimensions, filters)) for m in metrics]
-        else:
-            requests = [(metrics, required_tables)]
 
         try:
+            # Metrics are planned one by one so that no metric's joins affect another
             plans: list[JoinPlan] = []
-            for planned_metrics, tables in requests:
+            for metric in metrics:
+                tables = _required_tables([metric], dimensions, request.filter_predicates)
                 # We prefer anchoring on customers table if present, else first required table
                 preferred_root = "customers" if "customers" in tables else tables[0]
                 plan = self.schema_graph.resolve_join_path(tables, root_table=preferred_root)
                 logs.append(f"[GraphPathNode] Discovered minimal join tree: {plan.path_description}")
                 logger.info("Join path successfully resolved: %s", plan.path_description)
 
-                refusal = check_metric_safety(planned_metrics, plan)
+                refusal = check_metric_safety([metric], plan)
                 if refusal:
                     return refuse(refusal)
                 plans.append(plan)
@@ -211,13 +218,17 @@ class GraphPathNode:
 
 
 class SQLGeneratorNode:
-    """Assembles governed DuckDB SQL from semantic definitions and the join tree."""
+    """Assembles governed DuckDB SQL from the request, catalog definitions, and join plans."""
+
+    def __init__(self, catalog: SemanticCatalog) -> None:
+        self.catalog = catalog
 
     def __call__(self, state: AegisState) -> dict[str, Any]:
-        metrics = state.get("resolved_metrics", [])
-        dimensions = state.get("resolved_dimensions", [])
+        request = state.get("request")
+        metrics = request.metric_definitions(self.catalog) if request else []
+        dimensions = request.dimension_definitions(self.catalog) if request else []
+        filter_predicates = request.filter_predicates if request else []
         join_plan: JoinPlan | None = state.get("join_plan")
-        filter_predicates = state.get("filter_predicates", [])
         logs = list(state.get("logs", []))
 
         if len(metrics) > 1 and state.get("metric_plans"):

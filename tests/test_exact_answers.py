@@ -93,7 +93,9 @@ def rows(db_path: Path) -> dict[str, list[dict]]:
         conn.close()
 
 
-def expected(rows: dict[str, list[dict]], metric: str, dims: tuple[str, ...] = ()) -> dict[tuple, Decimal]:
+def expected(
+    rows: dict[str, list[dict]], metric: str, dims: tuple[str, ...] = (), tier: str | None = None
+) -> dict[tuple, Decimal]:
     """Aggregates one metric by following foreign keys from each of its own rows."""
     by_id = {t: {r["id"]: r for r in rs} for t, rs in rows.items()}
     table, keep, aggregate = METRICS[metric]
@@ -106,6 +108,8 @@ def expected(rows: dict[str, list[dict]], metric: str, dims: tuple[str, ...] = (
             related["subscriptions"] = by_id["subscriptions"][row["subscription_id"]]
         if "customer_id" in row:
             related["customers"] = by_id["customers"][row["customer_id"]]
+        if tier and related["customers"]["tier"] != tier:
+            continue
         if "subscriptions" in related:
             related["plans"] = by_id["plans"][related["subscriptions"]["plan_id"]]
         groups[tuple(related[DIMENSIONS[d][0]][DIMENSIONS[d][1]] for d in dims)].append(row)
@@ -214,6 +218,41 @@ def test_every_metric_combination_matches_the_fixture(pipeline: AegisPipeline, r
                     assert actual == oracle[m].get(key), (metrics, key, m)
 
 
+@pytest.mark.parametrize(
+    ("tier", "mrr", "revenue"), [("enterprise", 5994, 118815), ("growth", 756, 3699), ("starter", 137, 664)]
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Show active MRR and total revenue for {} customers",
+        "Show total revenue and active MRR for {} customers",
+        "What is our MRR and revenue for the {} tier?",
+        "For {} accounts, show active MRR and total revenue",
+    ],
+)
+def test_metric_totals_for_one_tier_are_exact(
+    pipeline: AegisPipeline, rows: dict, template: str, tier: str, mrr: int, revenue: int
+) -> None:
+    assert expected(rows, "active_mrr", tier=tier) == {(): mrr}
+    assert expected(rows, "total_revenue", tier=tier) == {(): revenue}
+    results = pipeline.run(template.format(tier))["query_results"]
+    assert results == [{"active_mrr": mrr, "total_revenue": revenue}]
+
+
+@pytest.mark.parametrize("tier", ["enterprise", "growth", "starter"])
+def test_every_metric_combination_for_one_tier_matches_the_fixture(
+    pipeline: AegisPipeline, rows: dict, tier: str
+) -> None:
+    for size in range(1, len(METRICS) + 1):
+        for metrics in combinations(METRICS, size):
+            state = pipeline.run(f"Show {' and '.join(metrics)} for {tier} customers")
+            assert not state.get("refusal_reason"), state.get("refusal_reason")
+            (row,) = state["query_results"]
+            for m in metrics:
+                actual = None if row[m] is None else Decimal(str(row[m]))
+                assert actual == expected(rows, m, tier=tier).get(()), (metrics, m)
+
+
 @pytest.fixture
 def sparse_pipeline(tmp_path: Path) -> AegisPipeline:
     """Growth has only MRR, starter only revenue, enterprise neither."""
@@ -256,6 +295,17 @@ def test_empty_metrics_keep_single_metric_null_behavior(sparse_pipeline: AegisPi
     assert sparse_pipeline.run(f"Show {' and '.join(metrics)}")["query_results"] == [alone]
 
 
+def test_tier_filter_keeps_null_behavior(sparse_pipeline: AegisPipeline) -> None:
+    question = "Show active MRR and total revenue and active customer count for {} customers"
+    results = {t: sparse_pipeline.run(question.format(t))["query_results"] for t in ("growth", "starter", "enterprise")}
+    empty = {"active_mrr": None, "total_revenue": None, "active_customer_count": 0}
+    assert results == {
+        "growth": [empty | {"active_mrr": 10}],
+        "starter": [empty | {"total_revenue": 20}],
+        "enterprise": [empty],
+    }
+
+
 @pytest.mark.parametrize(
     ("question", "fragment"),
     [
@@ -264,7 +314,27 @@ def test_empty_metrics_keep_single_metric_null_behavior(sparse_pipeline: AegisPi
         ("Show active MRR and churn rate by subscription status", "customer tier"),
         ("Show active MRR and total revenue by customer tier and plan name", "customer tier"),
         ("Show active MRR and total revenue by customer tier and subscription status", "customer tier"),
-        ("Show active MRR and total revenue for enterprise customers", "filtered"),
+        # Filtered and grouped at once
+        ("Show active MRR and total revenue by customer tier for enterprise customers", "filtered and grouped"),
+        ("Show active MRR and total revenue by plan name for enterprise customers", "filtered and grouped"),
+        # More than one tier
+        ("Show active MRR and total revenue for enterprise and starter customers", "comparisons"),
+        # Unknown or ambiguous tiers
+        ("Show active MRR and total revenue for platinum customers", "'platinum' is not a known customer tier"),
+        ("Show active MRR and total revenue for the gold tier", "'gold' is not a known customer tier"),
+        ("Show active MRR and total revenue for growth", "growth customers"),
+        ("Show active MRR and total revenue for non-enterprise customers", "non"),
+        ("Show active MRR and total revenue for enterprise plan", "plan"),
+        # A tier that may belong to only one metric
+        ("Show active MRR for enterprise customers and total revenue", "unclear which metrics"),
+        ("Show active MRR and enterprise revenue", "unclear which metrics"),
+        ("Show enterprise MRR and total revenue", "unclear which metrics"),
+        ("Show active MRR, total revenue and enterprise customers", "unclear which metrics"),
+        # Shapes that stay unsupported with a tier filter
+        ("Show active MRR and total revenue for enterprise customers this year", "date"),
+        ("Show active MRR and total revenue growth for enterprise customers", "trend"),
+        ("Top active MRR and total revenue for enterprise customers", "rank"),
+        ("Compare active MRR and total revenue for enterprise customers", "comparisons"),
         ("Show active MRR and total revenue in 2024", "date"),
     ],
 )

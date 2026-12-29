@@ -8,7 +8,8 @@ All return a user-facing reason, or None when the request is safe.
 """
 
 import re
-from typing import NamedTuple
+from typing import NamedTuple, get_args
+from src.agent.request import CustomerTier
 from src.graph.schema_graph import JoinPlan
 from src.semantic.models import DimensionDefinition, MetricDefinition, SemanticCatalog
 
@@ -22,6 +23,8 @@ class Span(NamedTuple):
     text: str
 
 
+TIER_NOUNS = {"tier", "customers", "accounts"}
+FILTER_WORDS = {"for", "in", "of"}
 GROUPING_WORDS = {"by", "per", "across", "each", "every"}
 
 # Words that never change what is being asked. Extend with care: an entry here is ignored.
@@ -81,6 +84,15 @@ def check_request(
         if found:
             reasons.append(f"{label} are not supported (found {_quote(found)}).")
             unknown = [w for w in unknown if w not in found]
+            if "growth" in found:
+                reasons.append("To filter by the Growth tier, write 'growth customers'.")
+    unknown_tier_nouns: set[int] = set()
+    for i, ((word, span), (noun, _)) in enumerate(zip(tokens, tokens[1:])):
+        if span is None and word in unknown and word.isalpha() and noun in TIER_NOUNS:
+            known = ", ".join(get_args(CustomerTier))
+            reasons.append(f"'{word}' is not a known customer tier. Known tiers: {known}.")
+            unknown = [w for w in unknown if w not in (word, noun)]
+            unknown_tier_nouns.add(i + 1)
     if unknown:
         reasons.append(f"These words were not understood: {_quote(unknown)}.")
     operators = re.findall(r"[<>=≠≤≥]+|!=", query)
@@ -107,13 +119,28 @@ def check_request(
             breakdown = word.endswith("breakdown") or tokens[i + 1 : i + 2] == [("breakdown", None)]
             if breakdown or (before >= 0 and (tokens[before][0] in GROUPING_WORDS or before in grouped)):
                 grouped.add(i)
-            else:
+            elif i not in unknown_tier_nouns:
                 reasons.append(f"'{word}' names a grouping; write 'by {word}' to group by it.")
         elif span is None and word in GROUPING_WORDS:
             target = tokens[after][1] if after < len(tokens) else None
             if target is None or target.kind != "dimension":
                 available = ", ".join(sorted(catalog.dimensions))
                 reasons.append(f"No grouping was recognized after '{word}'. Available groupings: {available}.")
+
+    # With several metrics, a tier beside one of them may be meant for that metric alone.
+    metric_positions = [i for i, (_, span) in enumerate(tokens) if span and span.kind == "metric"]
+    if len(metrics) > 1:
+        for i, (word, span) in enumerate(tokens):
+            if span and span.kind == "tier":
+                before = i - 1
+                while before >= 0 and tokens[before][0] in {"the", "our"}:
+                    before -= 1
+                introduced = before >= 0 and tokens[before][0] in FILTER_WORDS
+                if not introduced or metric_positions[0] < i < metric_positions[-1]:
+                    reasons.append(
+                        f"It is unclear which metrics '{word}' applies to; "
+                        f"to filter all of them, end the question with 'for {word.split()[0]} customers'."
+                    )
 
     # A bare column name such as 'status' belongs to several dimensions.
     for span in spans:
@@ -134,8 +161,11 @@ def check_request(
 
 def check_metric_combination(dimensions: list[DimensionDefinition], filter_predicates: list[str]) -> str | None:
     """Explains why several metrics cannot be combined for this request, or returns None if they can."""
-    if filter_predicates:
-        return "Several metrics cannot be filtered by tier yet; group them 'by customer tier' instead."
+    if filter_predicates and dimensions:
+        return (
+            "Several metrics cannot be filtered and grouped in one question. "
+            "Use either 'by customer tier' or a single tier such as 'for enterprise customers'."
+        )
     if any((d.table, d.column) != ("customers", "tier") for d in dimensions):
         return (
             "Several metrics can only be totaled or grouped by customer tier. "

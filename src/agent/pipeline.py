@@ -46,8 +46,8 @@ class AegisPipeline:
 
         # 1. Register nodes
         workflow.add_node("semantic_resolver", SemanticResolverNode(self.catalog))
-        workflow.add_node("graph_pathfinder", GraphPathNode(self.schema_graph))
-        workflow.add_node("sql_generator", SQLGeneratorNode())
+        workflow.add_node("graph_pathfinder", GraphPathNode(self.schema_graph, self.catalog))
+        workflow.add_node("sql_generator", SQLGeneratorNode(self.catalog))
         workflow.add_node(
             "ast_validator",
             ASTValidatorNode(SQLGlotValidator(allowed_tables=set(self.catalog.tables.keys()))),

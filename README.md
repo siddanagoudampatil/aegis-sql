@@ -220,6 +220,7 @@ with a reason, returns no result, and the CLI exits with status 1.
 | Metric by one or more dimensions | `Show active MRR by customer tier and plan name` |
 | Metric for one customer tier | `Show active MRR for enterprise customers` |
 | Several metrics, as totals | `Show active MRR and churn rate` |
+| Several metrics, as totals for one customer tier | `Show active MRR and total revenue for enterprise customers` |
 | Several metrics by customer tier | `Show active MRR and total revenue by customer tier` |
 | Count, for count metrics only | `How many active customers do we have?` |
 
@@ -227,7 +228,9 @@ Write dimensions after `by`, `per`, `across`, or `each`, in the singular form us
 the customer's tier, not the plan's; `growth` must be written `growth customers`, `growth accounts`, or `growth tier`.
 
 With several metrics, each is aggregated in its own subquery, with its own joins and filters, before the results are
-merged. A tier found by only one metric is kept.
+merged. A tier found by only one metric is kept. A tier filter applies to every metric, so introduce it with `for`, `in`,
+or `of`, and put it after the last metric or before the first. `Show active MRR for enterprise customers and total revenue`
+is refused because the filter could be meant for only one of them.
 
 A sum or rate with no matching rows is `NULL`, not 0; a count with no matching rows is 0. When grouping, a group with no
 rows for a metric is left out, or shows `NULL` (counts included) if another metric in the question has that group.
@@ -235,7 +238,8 @@ rows for a metric is left out, or shows `NULL` (counts included) if another metr
 Refused for now:
 
 - Dates and periods, ranking and limits, growth and trends, comparisons (including two tiers), and other conditions.
-- Several metrics with any other grouping, or filtered to one tier.
+- Several metrics with any other grouping, or with a tier filter and a grouping together.
+- Unknown customer tiers, such as `platinum customers`.
 - Groupings whose join could count a metric's rows more than once, such as MRR by invoice status or active customers by
   plan. Revenue, outstanding balance, or usage by a customer dimension *and* subscription status is also refused,
   because the planner currently picks an unsafe join path for it.
@@ -271,6 +275,7 @@ aegis-sql/
 │   ├── agent/                  # LangGraph Workflow Layer
 │   │   ├── __init__.py
 │   │   ├── state.py            # AegisState TypedDict definition
+│   │   ├── request.py          # Validated query request: metrics, groupings, tier filter
 │   │   ├── guards.py           # Refuses questions that cannot be answered exactly
 │   │   ├── nodes.py            # Resolver, Pathfinder, SQLGen, Validator, Sandbox
 │   │   └── pipeline.py         # StateGraph assembly & conditional compilation
@@ -282,6 +287,7 @@ aegis-sql/
     ├── test_schema_graph.py    # Topological join resolution tests
     ├── test_ast_parser.py      # AST sandbox & security boundary tests
     ├── test_pipeline_e2e.py    # End-to-end integration tests
+    ├── test_query_request.py   # Query request, parser, and planner tests
     ├── test_exact_answers.py   # Exact-answer and refusal regression tests
     └── test_cli.py             # CLI paths, exit codes, and missing databases
 ```
