@@ -211,7 +211,7 @@ ORDER BY
 ### 5. Supported Questions
 
 Questions are matched against phrases in `configs/semantic_catalog.yaml`; this is not general language understanding.
-Every word must be a catalog phrase, a tier filter, or known filler (`src/agent/guards.py`). Otherwise the engine refuses
+Every word must be a catalog phrase, a tier filter, a qualifier, or known filler (`src/agent/guards.py`). Otherwise the engine refuses
 with a reason, returns no result, and the CLI exits with status 1.
 
 | Pattern | Example |
@@ -226,6 +226,17 @@ with a reason, returns no result, and the CLI exits with status 1.
 
 Write dimensions after `by`, `per`, `across`, or `each`, in the singular form used in the catalog. A tier word always means
 the customer's tier, not the plan's; `growth` must be written `growth customers`, `growth accounts`, or `growth tier`.
+
+Some natural wordings map to the same requests. Each means exactly what the catalog metric computes:
+
+- `What percentage of subscriptions were canceled?` is the churn rate: canceled subscriptions out of all subscriptions.
+- `How much do customers owe us?` is the outstanding balance: open invoices only, not void or uncollectible ones.
+- `How much revenue have we collected?` is total revenue.
+- `current` and `currently` are accepted for MRR, outstanding balance, and active customers, which describe the state now.
+  `Current revenue` or `current churn` is refused because it implies a time period.
+- `along with`, `together with`, and `as well as` mean `and`. `plus` is refused because it could ask for a sum.
+
+A qualifier such as `current` or `collected` must fit every metric in the question; see `qualifiers` in the catalog.
 
 With several metrics, each is aggregated in its own subquery, with its own joins and filters, before the results are
 merged. A tier found by only one metric is kept. A tier filter applies to every metric, so introduce it with `for`, `in`,
@@ -249,11 +260,12 @@ Refused for now:
 ### 6. Evaluate Question Interpretation
 
 ```bash
-python -m evals.run
+python -m evals.run                                    # fixed question set
+python -m evals.run --questions evals/phrasing.yaml    # natural wordings and near misses
 ```
 
-This runs a fixed question set through the real pipeline on a temporary seeded database, with no network access, and
-counts correct, wrong, and refused outcomes. It is separate from the test suite; see `evals/README.md`.
+Each command runs a fixed question set through the real pipeline on a temporary seeded database, with no network access,
+and counts correct, wrong, and refused outcomes. This is separate from the test suite; see `evals/README.md`.
 
 ---
 
@@ -295,6 +307,7 @@ aegis-sql/
 ├── evals/                      # Offline evaluation of question interpretation
 │   ├── README.md               # Result categories and how to add questions
 │   ├── questions.yaml          # Questions with expected requests, rows, or refusal categories
+│   ├── phrasing.yaml           # Natural wordings and near misses, reported separately
 │   └── run.py                  # Evaluation command
 └── tests/
     ├── test_semantic_loader.py # Semantic catalog unit tests

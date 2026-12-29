@@ -1,6 +1,6 @@
 """Runs the question-interpretation evaluation offline against a freshly seeded DuckDB file.
 
-Usage, from the repository root: python -m evals.run [--json]
+Usage, from the repository root: python -m evals.run [--questions FILE] [--json]
 """
 
 import argparse
@@ -165,11 +165,12 @@ def run_on_fresh_seed(cases: dict[str, list[dict[str, Any]]]) -> list[dict[str, 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate question interpretation offline.")
+    parser.add_argument("--questions", type=Path, default=QUESTIONS_PATH, help="Question set to run.")
     parser.add_argument("--json", action="store_true", help="Print every record and the summary as JSON.")
     args = parser.parse_args()
 
     logging.disable(logging.CRITICAL)
-    records = run_on_fresh_seed(load_cases())
+    records = run_on_fresh_seed(load_cases(args.questions))
     summary = summarize(records)
 
     if args.json:

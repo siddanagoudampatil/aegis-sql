@@ -1,7 +1,7 @@
 """Safety checks that turn questions the planner cannot answer exactly into refusals.
 
 `check_request` runs after phrase matching: every word must be matched by the catalog, be a
-tier filter, or be known filler. Anything else may change the meaning, so it is not ignored.
+tier filter, be a qualifier that fits every metric, or be known filler. Anything else may change the meaning, so it is not ignored.
 `check_metric_combination` limits which requests may use several metrics.
 `check_metric_safety` runs after join planning: it rejects plans that would change a metric.
 All return a user-facing reason, or None when the request is safe.
@@ -70,7 +70,17 @@ def check_request(
             tokens.append((span.text, span))
 
     reasons: list[str] = []
-    unknown = [w for w, span in tokens if span is None and w not in FILLER_WORDS]
+    unknown: list[str] = []
+    for i, (word, span) in enumerate(tokens):
+        # A qualifier must fit every metric, and must not describe some other word after it
+        if metrics and all(word in m.qualifiers for m in metrics):
+            next_word, next_span = tokens[i + 1] if i + 1 < len(tokens) else ("", None)
+            before_metric = next_span is not None and next_span.kind == "metric"
+            before_filler = next_span is None and (not next_word or next_word in FILLER_WORDS)
+            if before_metric or before_filler:
+                continue
+        if span is None and word not in FILLER_WORDS:
+            unknown.append(word)
 
     if len(tiers) > 1:
         reasons.append("Tier comparisons are not supported; ask for the metric 'by customer tier' instead.")

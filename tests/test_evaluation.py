@@ -10,6 +10,7 @@ from src.agent.request import CustomerTierFilter, QueryRequest
 from tests.test_exact_answers import TABLES, expected
 
 CASES = evals.load_cases()
+PHRASING_CASES = evals.load_cases(evals.QUESTIONS_PATH.with_name("phrasing.yaml"))
 
 
 @pytest.fixture(scope="module")
@@ -28,7 +29,7 @@ def rows(tmp_path_factory: pytest.TempPathFactory) -> dict[str, list[dict]]:
         conn.close()
 
 
-@pytest.mark.parametrize("case", CASES["answered"], ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", CASES["answered"] + PHRASING_CASES["answered"], ids=lambda c: c["id"])
 def test_expected_rows_match_the_seed_data(rows: dict, case: dict) -> None:
     """Recomputes each case in plain Python, without the planner, catalog formulas, or SQL."""
     request = case["request"]
@@ -40,10 +41,12 @@ def test_expected_rows_match_the_seed_data(rows: dict, case: dict) -> None:
 
 
 def test_questions_are_unique_and_categories_known() -> None:
-    questions = [q for group in CASES.values() for case in group for q in case["questions"]]
+    sets = (CASES, PHRASING_CASES)
+    questions = [q for cases in sets for group in cases.values() for case in group for q in case["questions"]]
     assert len(questions) == len(set(questions))
-    assert {c["category"] for c in CASES["refused"]} <= set(evals.REFUSAL_PATTERNS)
-    assert {c["kind"] for c in CASES["refused"]} == {"ambiguous", "unsupported"}
+    for cases in sets:
+        assert {c["category"] for c in cases["refused"]} <= set(evals.REFUSAL_PATTERNS)
+        assert {c["kind"] for c in cases["refused"]} == {"ambiguous", "unsupported"}
 
 
 ANSWERABLE = {"id": "a", "request": {"metrics": ["active_mrr"]}, "rows": [{"active_mrr": 10}], "questions": ["q"]}

@@ -34,6 +34,9 @@ TIER_FILTER = re.compile(
     r"|growth(?: tier)?(?: customers| accounts)|growth tier)\b"
 )
 
+# Phrases that only join two items. 'plus' is excluded because it can ask for a sum.
+CONJUNCTION = re.compile(r"\b(?:along with|together with|as well as)\b")
+
 
 def _normalize(text: str) -> str:
     """Lowercases text and reduces punctuation and whitespace to single spaces."""
@@ -67,7 +70,7 @@ class SemanticResolverNode:
         logs.append(f"[SemanticResolver] Ingested user query: '{query}'")
 
         # Lowercase, drop punctuation, and collapse whitespace so phrases match reliably
-        clean_text = _normalize(query)
+        clean_text = CONJUNCTION.sub("and", _normalize(query))
         tokens = set(clean_text.split())
 
         resolved_metrics: list[MetricDefinition] = []

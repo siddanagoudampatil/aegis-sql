@@ -392,6 +392,73 @@ def test_grouping_scope_does_not_mask_other_refusals(pipeline: AegisPipeline, qu
     assert "unclear whether" not in pipeline.run(question)["refusal_reason"]
 
 
+@pytest.mark.parametrize(
+    ("question", "metrics", "dims", "tier"),
+    [
+        ("What's our current MRR?", ("active_mrr",), (), None),
+        ("How many active customers do we currently have?", ("active_customer_count",), (), None),
+        ("What is our current MRR and current outstanding balance?", ("active_mrr", "outstanding_amount"), (), None),
+        ("How much revenue have we collected?", ("total_revenue",), (), None),
+        ("How much revenue have we collected for growth customers?", ("total_revenue",), (), "growth"),
+        ("What percentage of subscriptions were canceled?", ("churn_rate",), (), None),
+        ("What percentage of our subscriptions are canceled by plan name?", ("churn_rate",), ("plan_name",), None),
+        ("How much do customers owe us?", ("outstanding_amount",), (), None),
+        ("Show MRR across customer tiers", ("active_mrr",), ("customer_tier",), None),
+        ("Show MRR along with revenue", ("active_mrr", "total_revenue"), (), None),
+        ("Show MRR as well as revenue by customer tier", ("active_mrr", "total_revenue"), ("customer_tier",), None),
+    ],
+)
+def test_natural_wording_maps_to_existing_requests(
+    pipeline: AegisPipeline, rows: dict, question: str, metrics: tuple, dims: tuple, tier: str | None
+) -> None:
+    state = pipeline.run(question)
+    request = state["request"]
+    assert (set(request.metrics), request.dimensions) == (set(metrics), dims), state["refusal_reason"]
+    assert [f.tier for f in request.filters] == ([tier] if tier else [])
+    for metric in metrics:
+        oracle = expected(rows, metric, dims, tier)
+        assert answer(state, metric, dims) == oracle
+
+
+@pytest.mark.parametrize(
+    ("question", "fragment"),
+    [
+        # "current" would mean a period, or describes something other than the metric
+        ("What is our current revenue?", "'current'"),
+        ("What is our current churn rate?", "'current'"),
+        ("Show current MRR and revenue", "'current'"),
+        ("Show MRR for current customers", "'current'"),
+        ("Show MRR for current enterprise customers", "'current'"),
+        ("Show outstanding balance by current plan", "'current'"),
+        ("What was our MRR last quarter?", "date"),
+        ("Show current MRR growth", "trend"),
+        # Only revenue is collected
+        ("How much MRR have we collected?", "'collected'"),
+        ("How much recurring revenue have we collected?", "'collected'"),
+        ("How much MRR and revenue have we collected?", "'collected'"),
+        # Other numerators, denominators, or periods than churn
+        ("What percentage of customers canceled?", "'percentage'"),
+        ("What percentage of active subscriptions were canceled?", "'active'"),
+        ("What percentage of subscriptions were not canceled?", "'not'"),
+        ("What percentage of canceled subscriptions are enterprise customers?", "'percentage'"),
+        ("What percentage of subscriptions were canceled this year?", "date"),
+        # Other debts than all open invoices
+        ("How much do we owe customers?", "metric"),
+        ("How many customers owe us?", "count"),
+        ("How much do active customers owe us?", "'active'"),
+        ("How much do active users owe us?", "'owe'"),
+        # Total or per tier, and sum or two figures
+        ("Show MRR across all customer tiers", "'all'"),
+        ("Show MRR plus revenue", "'plus'"),
+        ("Compare MRR across customer tiers", "comparisons"),
+        ("Show MRR across customer tiers along with revenue", "unclear whether"),
+        ("Show MRR for enterprise customers along with revenue", "unclear which metrics"),
+    ],
+)
+def test_near_misses_of_natural_wording_are_refused(pipeline: AegisPipeline, question: str, fragment: str) -> None:
+    assert_refused(pipeline.run(question), fragment)
+
+
 def test_revenue_by_tier_and_subscription_status_is_refused(pipeline: AegisPipeline) -> None:
     assert_refused(pipeline.run("Show total revenue by customer tier and subscription status"), "more than once")
 

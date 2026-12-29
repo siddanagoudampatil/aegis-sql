@@ -5,9 +5,15 @@ From the repository root, with the project installed:
 ```bash
 python -m evals.run          # counts, then every question that missed its expectation
 python -m evals.run --json   # every record, for comparing two versions
+python -m evals.run --questions evals/phrasing.yaml
 ```
 
-Each run seeds a temporary DuckDB file and sends every question in `questions.yaml` through the real pipeline. It needs
+There are two question sets with the same format and scoring. Report them separately:
+
+- `questions.yaml` is the fixed baseline set. Leave it unchanged so that counts stay comparable between versions.
+- `phrasing.yaml` has natural wordings of supported questions, and near misses that look similar but mean something else.
+
+Each run seeds a temporary DuckDB file and sends every question in the set through the real pipeline. It needs
 no network access and leaves `data/warehouse.duckdb` alone.
 
 This measures how well a fixed set of questions is understood. It is not a test suite: some questions are natural
@@ -38,6 +44,6 @@ could mislead a user. An `unexpected_refusal` or `wrong_refusal_reason` is repor
 
 ## Adding questions
 
-Add the wording to a case in `questions.yaml`, and decide the expected outcome before running it. Do not remove a
+Add the wording to a case in `phrasing.yaml`, and decide the expected outcome before running it. Do not remove a
 question because it fails. Refusal categories are recognized from message wording by `REFUSAL_PATTERNS` in `run.py`, so
 update that table when a message changes. `tests/test_evaluation.py` recomputes the expected rows from the seed data.
