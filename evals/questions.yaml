@@ -1,0 +1,274 @@
+# Evaluation set for question interpretation. See evals/README.md for the result categories.
+#
+# answered: every question in a case must produce this request and exactly these rows (any order).
+# refused:  every question in a case must be refused for this reason category.
+# Rows are explicit values from the seed data; tests/test_evaluation.py checks them independently.
+
+answered:
+  - id: mrr
+    request: {metrics: [active_mrr]}
+    rows: [{active_mrr: 6887}]
+    questions:
+      - What is our active MRR?
+      - Show active MRR
+      - How much monthly recurring revenue do we have?
+      - Give me our total MRR
+      - What's our current MRR?
+
+  - id: revenue
+    request: {metrics: [total_revenue]}
+    rows: [{total_revenue: 123178}]
+    questions:
+      - What is our total revenue?
+      - How much revenue do we have?
+      - Show collected revenue
+      - How much revenue have we collected?
+
+  - id: churn
+    request: {metrics: [churn_rate]}
+    rows: [{churn_rate: 30}]
+    questions:
+      - What is our churn rate?
+      - Show subscription churn
+      - What percentage of subscriptions were canceled?
+
+  - id: outstanding
+    request: {metrics: [outstanding_amount]}
+    rows: [{outstanding_amount: 695}]
+    questions:
+      - What is our outstanding balance?
+      - Show accounts receivable
+      - How much do customers owe us?
+
+  - id: active_customers
+    request: {metrics: [active_customer_count]}
+    rows: [{active_customer_count: 13}]
+    questions:
+      - How many active customers do we have?
+      - What is our customer count?
+      - Show the number of active customers
+
+  - id: mrr_by_tier
+    request: {metrics: [active_mrr], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, active_mrr: 5994}
+      - {customer_tier: growth, active_mrr: 756}
+      - {customer_tier: starter, active_mrr: 137}
+    questions:
+      - Show active MRR by customer tier
+      - Break down MRR by customer tier
+      - What is the MRR for each customer tier?
+      - MRR per account tier
+      - Show the tier breakdown of MRR
+      - Show MRR across customer tiers
+
+  - id: customers_by_tier
+    request: {metrics: [active_customer_count], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, active_customer_count: 6}
+      - {customer_tier: growth, active_customer_count: 4}
+      - {customer_tier: starter, active_customer_count: 3}
+    questions:
+      - How many active customers do we have per customer tier?
+      - Active customers by customer tier
+
+  - id: revenue_by_plan
+    request: {metrics: [total_revenue], dimensions: [plan_name]}
+    rows:
+      - {plan_name: Enterprise Annual, total_revenue: 114800}
+      - {plan_name: Growth Annual, total_revenue: 5724}
+      - {plan_name: Growth Monthly, total_revenue: 1990}
+      - {plan_name: Starter Annual, total_revenue: 468}
+      - {plan_name: Starter Monthly, total_revenue: 196}
+    questions:
+      - Show total revenue by plan name
+      - What is our revenue per plan?
+      - Revenue by product plan
+
+  - id: usage_by_event
+    request: {metrics: [total_usage], dimensions: [event_type]}
+    rows:
+      - {event_type: api_call, total_usage: 1035700}
+      - {event_type: compute_hour, total_usage: 5475}
+      - {event_type: export_gb, total_usage: 2768}
+    questions:
+      - Show total usage by event type
+      - What is our consumption per event type?
+
+  - id: mrr_by_tier_and_plan
+    request: {metrics: [active_mrr], dimensions: [customer_tier, plan_name]}
+    rows:
+      - {customer_tier: enterprise, plan_name: Enterprise Annual, active_mrr: 5994}
+      - {customer_tier: growth, plan_name: Growth Monthly, active_mrr: 597}
+      - {customer_tier: growth, plan_name: Growth Annual, active_mrr: 159}
+      - {customer_tier: starter, plan_name: Starter Monthly, active_mrr: 98}
+      - {customer_tier: starter, plan_name: Starter Annual, active_mrr: 39}
+    questions:
+      - Show active MRR by customer tier and plan name
+      - MRR per customer tier per plan
+
+  - id: enterprise_mrr
+    request: {metrics: [active_mrr], tier: enterprise}
+    rows: [{active_mrr: 5994}]
+    questions:
+      - Show active MRR for enterprise customers
+      - Enterprise MRR
+      - What is our MRR in the enterprise tier?
+      - How much MRR do enterprise accounts have?
+
+  - id: mrr_and_revenue
+    request: {metrics: [active_mrr, total_revenue]}
+    rows: [{active_mrr: 6887, total_revenue: 123178}]
+    questions:
+      - Show active MRR and total revenue
+      - What are our total revenue and MRR?
+      - Show MRR along with revenue
+
+  - id: mrr_and_churn
+    request: {metrics: [active_mrr, churn_rate]}
+    rows: [{active_mrr: 6887, churn_rate: 30}]
+    questions:
+      - Show active MRR and churn rate
+      - What are our churn and MRR?
+
+  - id: mrr_and_revenue_by_tier
+    request: {metrics: [active_mrr, total_revenue], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, active_mrr: 5994, total_revenue: 118815}
+      - {customer_tier: growth, active_mrr: 756, total_revenue: 3699}
+      - {customer_tier: starter, active_mrr: 137, total_revenue: 664}
+    questions:
+      - MRR and total revenue by customer tier
+      - Total revenue and MRR by customer tier
+      - Break down MRR and revenue by customer tier
+      - For each customer tier, show MRR and revenue
+      - By customer tier, show total revenue and MRR
+      - MRR by customer tier and revenue by customer tier
+
+  - id: growth_mrr_and_revenue
+    request: {metrics: [active_mrr, total_revenue], tier: growth}
+    rows: [{active_mrr: 756, total_revenue: 3699}]
+    questions:
+      - Show MRR and revenue for growth customers
+      - For growth accounts, show revenue and MRR
+      - What are our revenue and MRR in the growth tier?
+
+refused:
+  # Ambiguous: more than one reasonable reading
+  - id: grouping_scope
+    kind: ambiguous
+    category: ambiguous_grouping_scope
+    questions:
+      - MRR by customer tier and total revenue
+      - Total revenue by customer tier and MRR
+      - Show active MRR per customer tier, and churn rate
+      - Show MRR tier breakdown and total revenue
+      - Show MRR and revenue by customer tier and churn rate
+
+  - id: tier_scope
+    kind: ambiguous
+    category: ambiguous_tier_scope
+    questions:
+      - Show active MRR for enterprise customers and total revenue
+      - Show enterprise MRR and total revenue
+      - Show MRR and starter revenue
+
+  - id: tier_meaning
+    kind: ambiguous
+    category: ambiguous_tier_meaning
+    questions:
+      - Show total revenue by plan name for enterprise
+
+  - id: bare_status
+    kind: ambiguous
+    category: ambiguous_dimension
+    questions:
+      - Show total revenue by status
+      - What is our MRR per status?
+
+  # Unsupported: clear, but outside what the planner can answer
+  - id: dates
+    kind: unsupported
+    category: date
+    questions:
+      - What was our active MRR in March 2024?
+      - Show total revenue by month
+      - Show MRR and revenue by customer tier this year
+
+  - id: ranking
+    kind: unsupported
+    category: ranking
+    questions:
+      - Top 3 customers by total revenue
+      - Which customer tier has the highest MRR?
+
+  - id: trend
+    kind: unsupported
+    category: trend
+    questions:
+      - What is our MRR growth?
+      - Is our churn rate growing?
+
+  - id: comparison
+    kind: unsupported
+    category: comparison
+    questions:
+      - Compare MRR for enterprise and starter customers
+      - Show revenue for growth customers and starter customers
+      - Enterprise vs starter MRR
+
+  - id: conditions
+    kind: unsupported
+    category: condition
+    questions:
+      - Show MRR by customer name where MRR > 500
+
+  - id: other_words
+    kind: unsupported
+    category: unknown_words
+    questions:
+      - Show average MRR
+      - Show MRR excluding enterprise customers
+      - Show MRR for customer Acme
+
+  - id: unknown_tier
+    kind: unsupported
+    category: unknown_tier
+    questions:
+      - Show MRR and revenue for platinum customers
+      - What is our MRR in the gold tier?
+
+  - id: unknown_grouping
+    kind: unsupported
+    category: unknown_grouping
+    questions:
+      - Show MRR by region
+
+  - id: count_of_money
+    kind: unsupported
+    category: count_mismatch
+    questions:
+      - How many unpaid invoices do we have?
+
+  - id: no_metric
+    kind: unsupported
+    category: no_metric
+    questions:
+      - How many subscriptions were canceled?
+      - Show customer tier
+
+  - id: unsafe_join
+    kind: unsupported
+    category: unsafe_join
+    questions:
+      - Show active MRR by invoice status
+      - Show total revenue by customer tier and subscription status
+      - Active customers by plan name
+
+  - id: metric_combination
+    kind: unsupported
+    category: metric_combination
+    questions:
+      - Show MRR and revenue by plan name
+      - Show MRR by plan name and revenue
+      - Show MRR and revenue by customer tier for enterprise customers

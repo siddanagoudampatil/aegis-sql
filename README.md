@@ -230,7 +230,8 @@ the customer's tier, not the plan's; `growth` must be written `growth customers`
 With several metrics, each is aggregated in its own subquery, with its own joins and filters, before the results are
 merged. A tier found by only one metric is kept. A tier filter applies to every metric, so introduce it with `for`, `in`,
 or `of`, and put it after the last metric or before the first. `Show active MRR for enterprise customers and total revenue`
-is refused because the filter could be meant for only one of them.
+is refused because the filter could be meant for only one of them. Groupings follow the same placement rule:
+`MRR by customer tier and total revenue` is refused, with `MRR and total revenue by customer tier` as the fix.
 
 A sum or rate with no matching rows is `NULL`, not 0; a count with no matching rows is 0. When grouping, a group with no
 rows for a metric is left out, or shows `NULL` (counts included) if another metric in the question has that group.
@@ -244,6 +245,15 @@ Refused for now:
   plan. Revenue, outstanding balance, or usage by a customer dimension *and* subscription status is also refused,
   because the planner currently picks an unsafe join path for it.
 - Ambiguous column names such as `status`, and questions with no metric.
+
+### 6. Evaluate Question Interpretation
+
+```bash
+python -m evals.run
+```
+
+This runs a fixed question set through the real pipeline on a temporary seeded database, with no network access, and
+counts correct, wrong, and refused outcomes. It is separate from the test suite; see `evals/README.md`.
 
 ---
 
@@ -282,11 +292,16 @@ aegis-sql/
 │   └── utils/                  # AST Sandboxing & Transpilation
 │       ├── __init__.py
 │       └── ast_parser.py       # SQLGlot AST validation & query sanitation
+├── evals/                      # Offline evaluation of question interpretation
+│   ├── README.md               # Result categories and how to add questions
+│   ├── questions.yaml          # Questions with expected requests, rows, or refusal categories
+│   └── run.py                  # Evaluation command
 └── tests/
     ├── test_semantic_loader.py # Semantic catalog unit tests
     ├── test_schema_graph.py    # Topological join resolution tests
     ├── test_ast_parser.py      # AST sandbox & security boundary tests
     ├── test_pipeline_e2e.py    # End-to-end integration tests
+    ├── test_evaluation.py      # Evaluation scoring and expected-value tests
     ├── test_query_request.py   # Query request, parser, and planner tests
     ├── test_exact_answers.py   # Exact-answer and refusal regression tests
     └── test_cli.py             # CLI paths, exit codes, and missing databases

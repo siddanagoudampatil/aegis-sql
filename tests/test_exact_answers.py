@@ -342,6 +342,56 @@ def test_unsupported_metric_combinations_are_refused(pipeline: AegisPipeline, qu
     assert_refused(pipeline.run(question), fragment)
 
 
+@pytest.mark.parametrize(
+    ("question", "suggestion"),
+    [
+        ("MRR by customer tier and total revenue", "Show mrr and revenue by customer tier"),
+        ("Total revenue by customer tier and MRR", "Show revenue and mrr by customer tier"),
+        ("Show MRR per tier, total revenue", "Show mrr and revenue by customer tier"),
+        ("Show MRR tier breakdown and total revenue", "Show mrr and revenue by customer tier"),
+        ("Show MRR and, by customer tier, total revenue", "Show mrr and revenue by customer tier"),
+        ("MRR and revenue by customer tier and churn rate", "Show mrr and revenue and churn rate by customer tier"),
+    ],
+)
+def test_grouping_between_metrics_is_refused_with_a_working_suggestion(
+    pipeline: AegisPipeline, rows: dict, question: str, suggestion: str
+) -> None:
+    state = pipeline.run(question)
+    assert_refused(state, "unclear whether 'by customer tier' groups every metric", f"'{suggestion}'")
+    suggested = pipeline.run(suggestion)
+    for metric in state["resolved_metrics"]:
+        assert answer(suggested, metric.name, ("customer_tier",)) == expected(rows, metric.name, ("customer_tier",))
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "MRR and total revenue by customer tier",
+        "Total revenue and MRR by customer tier",
+        "By customer tier, show MRR and total revenue",
+        "MRR by customer tier and total revenue by customer tier",
+    ],
+)
+def test_clear_grouping_scope_is_still_answered(pipeline: AegisPipeline, question: str) -> None:
+    state = pipeline.run(question)
+    tiers = ("customer_tier",)
+    assert answer(state, "active_mrr", tiers) == {("enterprise",): 5994, ("growth",): 756, ("starter",): 137}
+    assert answer(state, "total_revenue", tiers) == {("enterprise",): 118815, ("growth",): 3699, ("starter",): 664}
+
+
+@pytest.mark.parametrize(
+    ("question", "fragment"),
+    [
+        # Rewording would not help these, so they keep their own reason
+        ("Show MRR by plan name and total revenue", "only be totaled or grouped by customer tier"),
+        ("Show MRR by customer tier and revenue for enterprise customers", "filtered and grouped"),
+    ],
+)
+def test_grouping_scope_does_not_mask_other_refusals(pipeline: AegisPipeline, question: str, fragment: str) -> None:
+    assert_refused(pipeline.run(question), fragment)
+    assert "unclear whether" not in pipeline.run(question)["refusal_reason"]
+
+
 def test_revenue_by_tier_and_subscription_status_is_refused(pipeline: AegisPipeline) -> None:
     assert_refused(pipeline.run("Show total revenue by customer tier and subscription status"), "more than once")
 

@@ -142,6 +142,17 @@ def check_request(
                         f"to filter all of them, end the question with 'for {word.split()[0]} customers'."
                     )
 
+    # Likewise, a tier grouping between metrics may be meant only for those before it. It is clear
+    # if the grouping also comes after the last metric or before the first.
+    if len(metrics) > 1 and not tiers and [(d.table, d.column) for d in dimensions] == [("customers", "tier")]:
+        groupings = [i for i, (_, span) in enumerate(tokens) if span and span.kind == "dimension"]
+        if all(metric_positions[0] < i < metric_positions[-1] for i in groupings):
+            phrases = " and ".join(dict.fromkeys(tokens[i][0] for i in metric_positions))
+            reasons.append(
+                "It is unclear whether 'by customer tier' groups every metric; to group all of them, "
+                f"ask 'Show {phrases} by customer tier'. Otherwise, ask for each metric separately."
+            )
+
     # A bare column name such as 'status' belongs to several dimensions.
     for span in spans:
         owners = [d.name for d in catalog.dimensions.values() if d.column == span.text]
