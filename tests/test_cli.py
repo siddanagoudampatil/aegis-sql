@@ -75,3 +75,22 @@ def test_missing_default_db_is_seeded(
     assert run_cli(monkeypatch, "-q", "What is our active MRR?") == 0
     assert default.is_file()
     assert "6887.00" in capsys.readouterr().out
+
+
+def test_demo_database_can_be_created_at_a_chosen_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setattr(seed_data, "DB_PATH", tmp_path / "default.duckdb")
+    demo = tmp_path / "demo.duckdb"
+    seed_data.main(demo)
+    assert not seed_data.DB_PATH.exists()
+    assert run_cli(monkeypatch, "--db", str(demo), "-q", "What is our active MRR?") == 0
+    assert "6887.00" in capsys.readouterr().out
+
+
+def test_seeding_a_chosen_path_never_touches_an_existing_file(tmp_path: Path) -> None:
+    existing = tmp_path / "mine.duckdb"
+    existing.write_bytes(b"not a demo")
+    with pytest.raises(FileExistsError, match="already exists"):
+        seed_data.main(existing)
+    assert existing.read_bytes() == b"not a demo"

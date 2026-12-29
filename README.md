@@ -5,6 +5,47 @@
 
 ---
 
+## Quick Demo
+
+From a checkout, with Python 3.10 or newer. No LLM, API key, or database server is needed.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install .
+
+demo="$(mktemp -d)/demo.duckdb"
+python -m data.seed_data "$demo"
+
+aegis-sql --db "$demo" -q "Show active MRR and total revenue for enterprise customers"
+aegis-sql --db "$demo" -q "How much do customers owe us?"
+aegis-sql --db "$demo" -q "MRR by customer tier and total revenue"
+aegis-sql --db "$demo" -q "Show active MRR by invoice status"
+```
+
+The first two are answered. The command also prints its log, join paths, and SQL.
+
+| Question | Answer |
+| :-- | :-- |
+| MRR and revenue for enterprise customers | `active_mrr` 5994.00, `total_revenue` 118815.00 |
+| How much do customers owe us? | `outstanding_amount` 695.00: the outstanding balance on open invoices, excluding uncollectible invoices |
+
+The last two are refused with exit status 1, because any number would be a guess or wrong:
+
+```
+✖ Cannot Answer Safely: It is unclear whether 'by customer tier' groups every
+metric; to group all of them, ask 'Show mrr and revenue by customer tier'.
+Otherwise, ask for each metric separately.
+
+✖ Cannot Answer Safely: The planned join through invoices can count rows of
+subscriptions more than once, so active_mrr would be wrong. Try fewer or
+different groupings.
+```
+
+The suggested wording works: `Show mrr and revenue by customer tier` returns both metrics for each tier. The second
+question fails because a subscription has many invoices, so its MRR would be added once per invoice (join fanout).
+
+---
+
 ## 1. System Overview
 
 Aegis-SQL is an enterprise-grade autonomous Semantic Copilot and Text-to-SQL engine engineered to eliminate LLM hallucinations in database querying. Production Text-to-SQL deployments fail primarily due to three failure modes:
@@ -156,11 +197,12 @@ Output:
 
 ### 3. Run the Test Suite
 
-Aegis-SQL includes a comprehensive test suite with 100% passing tests across unit, integration, and security boundaries:
-
 ```bash
-pytest tests/ -v
+python -m pytest
 ```
+
+CI (`.github/workflows/ci.yml`) runs the suite, both evaluations, and `scripts/smoke_cli.sh` on Linux with Python 3.10
+and 3.12, using the dependency versions pinned in `.github/constraints/`.
 
 ### 4. Execute the End-to-End CLI Engine
 
@@ -171,7 +213,11 @@ aegis-sql --query "What is our active MRR broken down by customer tier?"
 ```
 
 The command works from any directory (`python main.py` is equivalent from the repo root). Without `--db` it uses the
-bundled demo warehouse, seeding it on first use. A `--db` path that does not exist is an error; it is never seeded.
+demo warehouse, seeding it on first use. A `--db` path that does not exist is an error; it is never seeded.
+
+The default warehouse is `data/warehouse.duckdb` inside the installed package, so its first use needs write access there.
+If the environment is read-only, create the demo database elsewhere, as in the Quick Demo, and pass `--db`:
+`python -m data.seed_data NEW_PATH` writes only to that path and refuses to overwrite an existing file.
 
 Sample CLI output:
 
@@ -267,6 +313,17 @@ python -m evals.run --questions evals/phrasing.yaml    # natural wordings and ne
 Each command runs a fixed question set through the real pipeline on a temporary seeded database, with no network access,
 and counts correct, wrong, and refused outcomes. This is separate from the test suite; see `evals/README.md`.
 
+Results for this version, reported separately because the sets measure different things:
+
+| Question set | Answered correctly | Refused for the expected reason | Wrong or unexpected answers |
+| :-- | :-- | :-- | :-- |
+| `questions.yaml` (fixed, 88 questions) | 51 / 51 | 37 / 37 | 0 / 88 |
+| `phrasing.yaml` (80 questions) | 27 / 32 | 47 / 48 | 0 / 80 |
+
+The misses in `phrasing.yaml` are five clear questions that are refused, such as `What is our MRR right now?`, and one
+correct refusal that gives the wrong reason. Both sets are small and hand-written, so these are not accuracy estimates
+for real users.
+
 ---
 
 ## 6. Project Layout
@@ -282,7 +339,7 @@ aegis-sql/
 │   ├── __init__.py
 │   ├── schema.sql              # DuckDB DDL with relational constraints
 │   ├── seed_data.py            # Reproducible B2B SaaS dataset seeder
-│   └── warehouse.duckdb        # Seeded DuckDB database file
+│   └── warehouse.duckdb        # Created by the seeder; not committed
 ├── src/
 │   ├── __init__.py
 │   ├── exceptions.py           # Domain exception taxonomy
@@ -304,6 +361,11 @@ aegis-sql/
 │   └── utils/                  # AST Sandboxing & Transpilation
 │       ├── __init__.py
 │       └── ast_parser.py       # SQLGlot AST validation & query sanitation
+├── .github/
+│   ├── workflows/ci.yml        # Tests, evaluations, and CLI smoke test on Linux
+│   └── constraints/            # Pinned dependency versions for each CI Python
+├── scripts/
+│   └── smoke_cli.sh            # Checks the installed command outside the checkout
 ├── evals/                      # Offline evaluation of question interpretation
 │   ├── README.md               # Result categories and how to add questions
 │   ├── questions.yaml          # Questions with expected requests, rows, or refusal categories
