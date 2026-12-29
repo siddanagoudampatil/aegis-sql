@@ -34,6 +34,8 @@ class MetricDefinition(BaseModel):
     filter: str | None = None
     aggregation_type: str = "sum"
     aliases: list[str] = Field(default_factory=list)
+    # Words that may describe the metric in a question without changing its value
+    qualifiers: list[str] = Field(default_factory=list)
     join_hints: list[str] = Field(default_factory=list)
 
     @field_validator("name", "target_table")

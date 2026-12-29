@@ -64,6 +64,8 @@ tables:
       quantity: "Units consumed"
       recorded_at: "Timestamp event was logged"
 
+# `qualifiers` are words that may describe a metric without changing its value. "current" fits only
+# metrics that measure the state now; for revenue, usage, or churn it would imply a time period.
 metrics:
   active_mrr:
     name: "active_mrr"
@@ -80,6 +82,7 @@ metrics:
       - "active mrr"
       - "monthly recurring revenue"
       - "recurring revenue"
+    qualifiers: ["current", "currently"]
 
   churn_rate:
     name: "churn_rate"
@@ -93,6 +96,12 @@ metrics:
       - "churn rate"
       - "cancellation rate"
       - "subscription churn"
+      - "percentage of subscriptions were canceled"
+      - "percentage of subscriptions are canceled"
+      - "percentage of subscriptions have been canceled"
+      - "percentage of our subscriptions were canceled"
+      - "percentage of our subscriptions are canceled"
+      - "percentage of our subscriptions have been canceled"
 
   total_revenue:
     name: "total_revenue"
@@ -107,6 +116,7 @@ metrics:
       - "collected revenue"
       - "paid revenue"
       - "total collections"
+    qualifiers: ["collected"]
 
   outstanding_amount:
     name: "outstanding_amount"
@@ -122,6 +132,8 @@ metrics:
       - "open invoice balance"
       - "accounts receivable"
       - "ar"
+      - "customers owe us"
+    qualifiers: ["current", "currently"]
 
   total_usage:
     name: "total_usage"
@@ -149,6 +161,7 @@ metrics:
       - "customer count"
       - "customer base"
       - "active users"
+    qualifiers: ["current", "currently"]
 
 dimensions:
   customer_tier:
@@ -160,6 +173,7 @@ dimensions:
     aliases:
       - "tier"
       - "customer tier"
+      - "customer tiers"
       - "account tier"
       - "tier breakdown"
 

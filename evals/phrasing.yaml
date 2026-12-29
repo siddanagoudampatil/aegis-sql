@@ -1,0 +1,293 @@
+# Natural wordings and near misses. Same format and scoring as questions.yaml, reported separately.
+#
+# answered: wordings that mean an existing request.
+# refused:  wordings that look like a supported question but mean something else, or are unclear.
+
+answered:
+  # "current" fits metrics that describe the state now
+  - id: current_mrr
+    request: {metrics: [active_mrr]}
+    rows: [{active_mrr: 6887}]
+    questions:
+      - What is our current active MRR?
+      - What is our MRR currently?
+      - What is our MRR right now?
+
+  - id: current_mrr_by_tier
+    request: {metrics: [active_mrr], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, active_mrr: 5994}
+      - {customer_tier: growth, active_mrr: 756}
+      - {customer_tier: starter, active_mrr: 137}
+    questions:
+      - Show current MRR by customer tier
+      - Show active MRR by customer tiers
+
+  - id: current_enterprise_mrr
+    request: {metrics: [active_mrr], tier: enterprise}
+    rows: [{active_mrr: 5994}]
+    questions:
+      - Show current MRR for enterprise customers
+
+  - id: current_customers
+    request: {metrics: [active_customer_count]}
+    rows: [{active_customer_count: 13}]
+    questions:
+      - How many active customers do we currently have?
+
+  # Money customers owe is the accounts receivable balance
+  - id: owed
+    request: {metrics: [outstanding_amount]}
+    rows: [{outstanding_amount: 695}]
+    questions:
+      - What's the current outstanding balance?
+      - How much do our customers owe us?
+      - What do customers owe us?
+      - How much money do customers owe us?
+
+  - id: owed_by_tier
+    request: {metrics: [outstanding_amount], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: growth, outstanding_amount: 597}
+      - {customer_tier: starter, outstanding_amount: 98}
+    questions:
+      - How much do customers owe us by customer tier?
+
+  - id: owed_by_starter
+    request: {metrics: [outstanding_amount], tier: starter}
+    rows: [{outstanding_amount: 98}]
+    questions:
+      - How much do starter customers owe us?
+
+  # Collected revenue is settled revenue
+  - id: collected
+    request: {metrics: [total_revenue]}
+    rows: [{total_revenue: 123178}]
+    questions:
+      - How much total revenue have we collected?
+      - Show revenue collected
+      - How much cash have we collected?
+
+  - id: collected_by_tier
+    request: {metrics: [total_revenue], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, total_revenue: 118815}
+      - {customer_tier: growth, total_revenue: 3699}
+      - {customer_tier: starter, total_revenue: 664}
+    questions:
+      - How much revenue have we collected by customer tier?
+      - Show total revenue across customer tiers
+
+  - id: collected_enterprise
+    request: {metrics: [total_revenue], tier: enterprise}
+    rows: [{total_revenue: 118815}]
+    questions:
+      - How much revenue have we collected for enterprise customers?
+
+  # Canceled subscriptions as a share of all subscriptions is the churn rate
+  - id: canceled_share
+    request: {metrics: [churn_rate]}
+    rows: [{churn_rate: 30}]
+    questions:
+      - What percentage of subscriptions are canceled?
+      - What percentage of subscriptions have been canceled?
+      - What percentage of our subscriptions were canceled?
+      - What percent of subscriptions were cancelled?
+
+  - id: canceled_share_by_tier
+    request: {metrics: [churn_rate], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, churn_rate: 33.33}
+      - {customer_tier: growth, churn_rate: 16.67}
+      - {customer_tier: starter, churn_rate: 40}
+    questions:
+      - What percentage of subscriptions were canceled per customer tier?
+
+  - id: customers_by_tier
+    request: {metrics: [active_customer_count], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, active_customer_count: 6}
+      - {customer_tier: growth, active_customer_count: 4}
+      - {customer_tier: starter, active_customer_count: 3}
+    questions:
+      - How many active customers do we have across customer tiers?
+
+  # Other ways to say "and"
+  - id: joined
+    request: {metrics: [active_mrr, total_revenue]}
+    rows: [{active_mrr: 6887, total_revenue: 123178}]
+    questions:
+      - Show MRR as well as total revenue
+      - Show total revenue along with MRR
+
+  - id: joined_churn
+    request: {metrics: [active_mrr, churn_rate]}
+    rows: [{active_mrr: 6887, churn_rate: 30}]
+    questions:
+      - Show churn rate along with MRR
+      - Show MRR together with churn
+
+  - id: joined_by_tier
+    request: {metrics: [active_mrr, total_revenue], dimensions: [customer_tier]}
+    rows:
+      - {customer_tier: enterprise, active_mrr: 5994, total_revenue: 118815}
+      - {customer_tier: growth, active_mrr: 756, total_revenue: 3699}
+      - {customer_tier: starter, active_mrr: 137, total_revenue: 664}
+    questions:
+      - Show MRR along with revenue by customer tier
+      - Show MRR and revenue across customer tiers
+
+  - id: joined_growth
+    request: {metrics: [active_mrr, total_revenue], tier: growth}
+    rows: [{active_mrr: 756, total_revenue: 3699}]
+    questions:
+      - Show MRR along with revenue for growth customers
+
+refused:
+  # Past states are not stored
+  - id: historical
+    kind: unsupported
+    category: date
+    questions:
+      - What was our MRR?
+      - What was our MRR last quarter?
+      - What is our MRR for the current month?
+      - Show MRR as of January
+
+  # "current" implies a period for metrics that accumulate, and only one metric may fit it
+  - id: current_period
+    kind: ambiguous
+    category: date
+    questions:
+      - What is our current revenue?
+      - What is our current churn rate?
+      - Show current usage by event type
+      - Show current MRR and revenue
+
+  # "current" describes the customers or plan, not the metric
+  - id: current_other
+    kind: ambiguous
+    category: date
+    questions:
+      - Show MRR for current customers
+      - Show MRR for current enterprise customers
+      - Show outstanding balance by current plan
+
+  - id: collected_near_miss
+    kind: unsupported
+    category: unknown_words
+    questions:
+      - How much MRR have we collected?
+      - How much recurring revenue have we collected?
+      - How much MRR and revenue have we collected?
+      - How much revenue have we not collected?
+
+  - id: collected_period
+    kind: unsupported
+    category: date
+    questions:
+      - How much revenue have we collected this year?
+
+  # A different numerator or denominator from churn_rate
+  - id: canceled_near_miss
+    kind: unsupported
+    category: unknown_words
+    questions:
+      - What percentage of customers canceled?
+      - What percentage of active subscriptions were canceled?
+      - What percentage of subscriptions were not canceled?
+      - What percentage of subscriptions are active?
+      - What percentage of canceled subscriptions are enterprise customers?
+      - What percentage of revenue comes from enterprise customers?
+
+  - id: canceled_period
+    kind: unsupported
+    category: date
+    questions:
+      - What percentage of subscriptions were canceled this year?
+
+  - id: canceled_by_whom
+    kind: ambiguous
+    category: unknown_grouping
+    questions:
+      - What percentage of subscriptions were canceled by enterprise customers?
+
+  - id: owe_near_miss
+    kind: unsupported
+    category: unknown_words
+    questions:
+      - How much do we owe customers?
+      - How much do active customers owe us?
+      - How much does our customer base owe us?
+      - How much do active users owe us?
+      - How much do customers owe us on average?
+
+  - id: owe_count
+    kind: unsupported
+    category: count_mismatch
+    questions:
+      - How many customers owe us?
+
+  - id: owe_past
+    kind: unsupported
+    category: date
+    questions:
+      - How much did customers owe us in March?
+
+  - id: owe_ranking
+    kind: unsupported
+    category: ranking
+    questions:
+      - Which customers owe us the most?
+
+  - id: growth
+    kind: ambiguous
+    category: trend
+    questions:
+      - Show current MRR growth
+      - Show MRR growth along with revenue
+      - Show MRR along with revenue for growth
+      - Show MRR across growth
+
+  - id: grouping_scope
+    kind: ambiguous
+    category: ambiguous_grouping_scope
+    questions:
+      - Show MRR across customer tiers along with revenue
+      - Show MRR by customer tier along with churn
+
+  - id: tier_scope
+    kind: ambiguous
+    category: ambiguous_tier_scope
+    questions:
+      - Show MRR for enterprise customers along with revenue
+
+  - id: comparison
+    kind: unsupported
+    category: comparison
+    questions:
+      - Compare MRR across customer tiers
+      - Compare MRR along with revenue
+      - Show MRR for enterprise customers along with starter customers
+
+  # One total or one row per tier; a sum or two figures
+  - id: total_or_split
+    kind: ambiguous
+    category: unknown_words
+    questions:
+      - Show MRR across all customer tiers
+      - Show MRR plus revenue
+      - Show MRR along customer tier
+
+  - id: tier_count
+    kind: unsupported
+    category: count_mismatch
+    questions:
+      - How many customer tiers have MRR?
+
+  - id: unsafe_join
+    kind: unsupported
+    category: unsafe_join
+    questions:
+      - Show current MRR by invoice status
+      - How many active customers do we currently have by plan name?

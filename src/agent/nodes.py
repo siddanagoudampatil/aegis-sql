@@ -12,6 +12,8 @@ import logging
 import re
 from typing import Any
 import duckdb
+from src.agent.guards import Span, check_metric_combination, check_metric_safety, check_request
+from src.agent.request import CustomerTierFilter, QueryRequest
 from src.agent.state import AegisState
 from src.exceptions import (
     ASTValidationError,
@@ -26,6 +28,34 @@ from src.utils.ast_parser import SQLGlotValidator
 
 logger = logging.getLogger("aegis_sql.agent.nodes")
 
+# 'growth' alone usually means a trend, so it must be followed by tier, customers or accounts
+TIER_FILTER = re.compile(
+    r"\b(?:(?:starter|enterprise)(?: tier)?(?: customers| accounts)?"
+    r"|growth(?: tier)?(?: customers| accounts)|growth tier)\b"
+)
+
+# Phrases that only join two items. 'plus' is excluded because it can ask for a sum.
+CONJUNCTION = re.compile(r"\b(?:along with|together with|as well as)\b")
+
+
+def _normalize(text: str) -> str:
+    """Lowercases text and reduces punctuation and whitespace to single spaces."""
+    return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+
+
+def _required_tables(
+    metrics: list[MetricDefinition],
+    dimensions: list[DimensionDefinition],
+    filter_predicates: list[str],
+) -> list[str]:
+    """Lists the tables needed by metrics, their join hints, dimensions, and filters, in that order."""
+    tables: list[str] = []
+    for metric in metrics:
+        tables += [metric.target_table, *metric.join_hints]
+    tables += [d.table for d in dimensions]
+    tables += [f.split(".")[0] for f in filter_predicates]
+    return list(dict.fromkeys(t.lower() for t in tables))
+
 
 class SemanticResolverNode:
     """Resolves natural language queries into governed catalog metrics and dimensions."""
@@ -39,55 +69,57 @@ class SemanticResolverNode:
         logs = list(state.get("logs", []))
         logs.append(f"[SemanticResolver] Ingested user query: '{query}'")
 
-        query_normalized = query.lower()
-        # Remove non-alphanumeric characters for clean token matching
-        clean_text = re.sub(r"[^\w\s]", " ", query_normalized)
+        # Lowercase, drop punctuation, and collapse whitespace so phrases match reliably
+        clean_text = CONJUNCTION.sub("and", _normalize(query))
         tokens = set(clean_text.split())
 
         resolved_metrics: list[MetricDefinition] = []
         resolved_dimensions: list[DimensionDefinition] = []
         filter_predicates: list[str] = []
+        spans: list[Span] = []
 
         # Match Metrics and Dimensions by prioritizing longest multi-word phrase matches
         candidates = []
         for m in self.catalog.metrics.values():
-            terms = [m.name, m.display_name.lower()] + [a.lower() for a in m.aliases]
-            for term in set(terms):
+            for term in {_normalize(t) for t in [m.name, m.display_name, *m.aliases]}:
                 candidates.append((len(term), term, "metric", m))
 
         for d in self.catalog.dimensions.values():
-            terms = [d.name, d.display_name.lower(), d.column] + [a.lower() for a in d.aliases]
-            for term in set(terms):
+            for term in {_normalize(t) for t in [d.name, d.display_name, d.column, *d.aliases]}:
                 candidates.append((len(term), term, "dimension", d))
 
         candidates.sort(key=lambda x: x[0], reverse=True)
 
-        claimed_spans: list[tuple[int, int]] = []
-        matched_metric_names: set[str] = set()
-        matched_dim_names: set[str] = set()
+        def claim(start: int, end: int, kind: str) -> bool:
+            """Records a phrase unless it overlaps one that is already matched."""
+            if any(start < s.end and end > s.start for s in spans):
+                return False
+            spans.append(Span(start, end, kind, clean_text[start:end]))
+            return True
+
+        # Tier filters go first so that 'enterprise tier' is not also read as a grouping
+        tiers: list[str] = []
+        for match in TIER_FILTER.finditer(clean_text):
+            claim(match.start(), match.end(), "tier")
+            tier = match.group().split()[0]
+            if tier not in tiers:
+                tiers.append(tier)
 
         for _, term, kind, entity in candidates:
-            if kind == "metric" and entity.name in matched_metric_names:
-                continue
-            if kind == "dimension" and entity.name in matched_dim_names:
-                continue
-
             for match in re.finditer(rf"\b{re.escape(term)}\b", clean_text):
-                start, end = match.span()
-                # Suppress sub-tokens that overlap with already matched longer phrases
-                if any(not (end <= cs or start >= ce) for cs, ce in claimed_spans):
+                if not claim(match.start(), match.end(), kind):
                     continue
+                resolved = resolved_metrics if kind == "metric" else resolved_dimensions
+                if entity not in resolved:
+                    resolved.append(entity)
+                    logs.append(f"[SemanticResolver] Identified {kind}: {entity.name} ('{term}')")
 
-                claimed_spans.append((start, end))
-                if kind == "metric":
-                    matched_metric_names.add(entity.name)
-                    resolved_metrics.append(entity)
-                    logs.append(f"[SemanticResolver] Identified metric: {entity.name} ('{term}')")
-                else:
-                    matched_dim_names.add(entity.name)
-                    resolved_dimensions.append(entity)
-                    logs.append(f"[SemanticResolver] Identified dimension: {entity.name} ('{term}')")
-                break
+        # 'MRR growth tier ...' asks for a trend, not for the Growth tier
+        for span in [s for s in spans if s.kind == "tier" and s.text.startswith("growth")]:
+            if any(s.kind == "metric" and s.end + 1 == span.start for s in spans):
+                spans.remove(span)
+                if not any(s.kind == "tier" and s.text.startswith("growth") for s in spans):
+                    tiers.remove("growth")
 
         # Fallback heuristic: If no metrics matched, default to active_mrr if 'mrr' appears anywhere
         if not resolved_metrics and "mrr" in tokens:
@@ -96,40 +128,36 @@ class SemanticResolverNode:
                 resolved_metrics.append(mrr_metric)
                 logs.append("[SemanticResolver] Fallback matched 'mrr' -> active_mrr")
 
-        # Extract explicit tier filters if present in query text
-        for tier in ["starter", "growth", "enterprise"]:
-            if tier in tokens:
-                filter_predicates.append(f"customers.tier = '{tier}'")
-                logs.append(f"[SemanticResolver] Extracted filter: customers.tier = '{tier}'")
+        for tier in tiers:
+            filter_predicates.append(f"customers.tier = '{tier}'")
+            logs.append(f"[SemanticResolver] Extracted filter: customers.tier = '{tier}'")
 
         if not resolved_metrics:
             logger.warning("No metrics resolved from query: '%s'", query)
             logs.append("[SemanticResolver] Warning: No metric identified in user query.")
 
         # 3. Determine all required tables across metrics, dimensions, and join hints
-        required_tables: list[str] = []
-        for m in resolved_metrics:
-            tbl = m.target_table.lower()
-            if tbl not in required_tables:
-                required_tables.append(tbl)
-            for hint in m.join_hints:
-                h_tbl = hint.lower()
-                if h_tbl not in required_tables:
-                    required_tables.append(h_tbl)
-
-        for d in resolved_dimensions:
-            tbl = d.table.lower()
-            if tbl not in required_tables:
-                required_tables.append(tbl)
-
-        for f in filter_predicates:
-            tbl = f.split(".")[0].lower()
-            if tbl not in required_tables:
-                required_tables.append(tbl)
+        required_tables = _required_tables(resolved_metrics, resolved_dimensions, filter_predicates)
 
         logs.append(f"[SemanticResolver] Required warehouse tables: {required_tables}")
 
+        refusal = check_request(
+            query, clean_text, spans, resolved_metrics, resolved_dimensions, tiers, self.catalog
+        )
+        if refusal:
+            logger.warning("Refusing query: %s", refusal)
+            logs.append(f"[SemanticResolver] Refused: {refusal}")
+            request = None
+        else:
+            request = QueryRequest(
+                metrics=[m.name for m in resolved_metrics],
+                dimensions=[d.name for d in resolved_dimensions],
+                filters=[CustomerTierFilter(tier=t) for t in tiers],
+            )
+
         return {
+            "request": request,
+            "refusal_reason": refusal,
             "resolved_metrics": resolved_metrics,
             "resolved_dimensions": resolved_dimensions,
             "required_tables": required_tables,
@@ -139,27 +167,53 @@ class SemanticResolverNode:
 
 
 class GraphPathNode:
-    """Computes the minimal join tree across all required warehouse tables."""
+    """Computes a minimal, safe join tree for each metric in the request."""
 
-    def __init__(self, schema_graph: SchemaGraph) -> None:
+    def __init__(self, schema_graph: SchemaGraph, catalog: SemanticCatalog) -> None:
         self.schema_graph = schema_graph
+        self.catalog = catalog
 
     def __call__(self, state: AegisState) -> dict[str, Any]:
-        required_tables = state.get("required_tables", [])
+        request = state.get("request")
         logs = list(state.get("logs", []))
 
-        if not required_tables:
-            logger.error("GraphPathNode received empty table requirements.")
-            logs.append("[GraphPathNode] Error: No tables requested for join resolution.")
+        if request is None:
+            logger.error("GraphPathNode received no query request.")
+            logs.append("[GraphPathNode] Error: No query request to plan.")
             return {"join_plan": None, "logs": logs}
 
+        metrics = request.metric_definitions(self.catalog)
+        dimensions = request.dimension_definitions(self.catalog)
+
+        def refuse(reason: str) -> dict[str, Any]:
+            logger.warning("Refusing query: %s", reason)
+            logs.append(f"[GraphPathNode] Refused: {reason}")
+            return {"join_plan": None, "metric_plans": [], "refusal_reason": reason, "logs": logs}
+
+        if len(metrics) > 1:
+            refusal = check_metric_combination(dimensions, request.filter_predicates)
+            if refusal:
+                return refuse(refusal)
+
         try:
-            # We prefer anchoring on customers table if present, else first required table
-            preferred_root = "customers" if "customers" in required_tables else required_tables[0]
-            join_plan = self.schema_graph.resolve_join_path(required_tables, root_table=preferred_root)
-            logs.append(f"[GraphPathNode] Discovered minimal join tree: {join_plan.path_description}")
-            logger.info("Join path successfully resolved: %s", join_plan.path_description)
-            return {"join_plan": join_plan, "logs": logs}
+            # Metrics are planned one by one so that no metric's joins affect another
+            plans: list[JoinPlan] = []
+            for metric in metrics:
+                tables = _required_tables([metric], dimensions, request.filter_predicates)
+                # We prefer anchoring on customers table if present, else first required table
+                preferred_root = "customers" if "customers" in tables else tables[0]
+                plan = self.schema_graph.resolve_join_path(tables, root_table=preferred_root)
+                logs.append(f"[GraphPathNode] Discovered minimal join tree: {plan.path_description}")
+                logger.info("Join path successfully resolved: %s", plan.path_description)
+
+                refusal = check_metric_safety([metric], plan)
+                if refusal:
+                    return refuse(refusal)
+                plans.append(plan)
+
+            if len(metrics) > 1:
+                return {"join_plan": None, "metric_plans": plans, "logs": logs}
+            return {"join_plan": plans[0], "logs": logs}
         except (SchemaLinkError, Exception) as exc:
             logger.error("Relational join path resolution failed: %s", exc)
             logs.append(f"[GraphPathNode] Resolution error: {exc}")
@@ -167,14 +221,24 @@ class GraphPathNode:
 
 
 class SQLGeneratorNode:
-    """Assembles governed DuckDB SQL from semantic definitions and the join tree."""
+    """Assembles governed DuckDB SQL from the request, catalog definitions, and join plans."""
+
+    def __init__(self, catalog: SemanticCatalog) -> None:
+        self.catalog = catalog
 
     def __call__(self, state: AegisState) -> dict[str, Any]:
-        metrics = state.get("resolved_metrics", [])
-        dimensions = state.get("resolved_dimensions", [])
+        request = state.get("request")
+        metrics = request.metric_definitions(self.catalog) if request else []
+        dimensions = request.dimension_definitions(self.catalog) if request else []
+        filter_predicates = request.filter_predicates if request else []
         join_plan: JoinPlan | None = state.get("join_plan")
-        filter_predicates = state.get("filter_predicates", [])
         logs = list(state.get("logs", []))
+
+        if len(metrics) > 1 and state.get("metric_plans"):
+            generated_sql = self._combine_metrics(metrics, dimensions, state["metric_plans"], filter_predicates)
+            logs.append(f"[SQLGenerator] Generated SQL combining {len(metrics)} separately aggregated metrics.")
+            logger.debug("Generated SQL:\n%s", generated_sql)
+            return {"generated_sql": generated_sql, "logs": logs}
 
         if not join_plan:
             logs.append("[SQLGenerator] Cannot generate SQL: missing join plan.")
@@ -228,6 +292,39 @@ class SQLGeneratorNode:
         logger.debug("Generated SQL:\n%s", generated_sql)
 
         return {"generated_sql": generated_sql, "logs": logs}
+
+    @staticmethod
+    def _combine_metrics(
+        metrics: list[MetricDefinition],
+        dimensions: list[DimensionDefinition],
+        plans: list[JoinPlan],
+        filter_predicates: list[str],
+    ) -> str:
+        """Aggregates each metric in its own subquery, then merges the results by group.
+
+        Each subquery fills one metric column and leaves the others NULL. Stacking them and
+        taking MAX per group picks out that single value, so a group found by only one metric
+        is kept, with NULL for the metrics that have no rows there.
+        """
+        subqueries: list[str] = []
+        for metric, plan in zip(metrics, plans):
+            columns = [f"{d.table}.{d.column} AS {d.name}" for d in dimensions]
+            columns += [f"{m.formula if m is metric else 'NULL'} AS {m.name}" for m in metrics]
+            sql = f"SELECT {', '.join(columns)}\n{plan.render_from_clause()}"
+            conditions = ([metric.filter] if metric.filter else []) + filter_predicates
+            if conditions:
+                sql += f"\nWHERE {' AND '.join(conditions)}"
+            if dimensions:
+                sql += f"\nGROUP BY {', '.join(f'{d.table}.{d.column}' for d in dimensions)}"
+            subqueries.append(sql)
+
+        groups = [f"per_metric.{d.name}" for d in dimensions]
+        columns = groups + [f"MAX(per_metric.{m.name}) AS {m.name}" for m in metrics]
+        stacked = "\nUNION ALL\n".join(subqueries)
+        sql = f"SELECT {', '.join(columns)}\nFROM (\n{stacked}\n) AS per_metric"
+        if groups:
+            sql += f"\nGROUP BY {', '.join(groups)}\nORDER BY {metrics[0].name} DESC NULLS LAST, {', '.join(groups)}"
+        return sql + ";"
 
 
 class ASTValidatorNode:

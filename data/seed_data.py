@@ -8,6 +8,7 @@ timestamps, partial payments, open invoices), and strict foreign key relations.
 from datetime import date, datetime, timedelta
 import logging
 from pathlib import Path
+import sys
 import duckdb
 
 logging.basicConfig(
@@ -262,10 +263,16 @@ def seed_database(conn: duckdb.DuckDBPyConnection) -> None:
     logger.info("Database seeding successfully completed. Total warehouse rows: %d", total_rows)
 
 
-def main() -> None:
-    """CLI entrypoint to initialize and seed data/warehouse.duckdb."""
-    logger.info("Initializing DuckDB warehouse at: %s", DB_PATH)
-    conn = get_connection(DB_PATH)
+def main(new_db_path: Path | None = None) -> None:
+    """Seeds data/warehouse.duckdb, or a new file at `new_db_path`.
+
+    Seeding deletes existing rows, so a path given by the user must not exist yet.
+    """
+    if new_db_path is not None and new_db_path.exists():
+        raise FileExistsError(f"{new_db_path} already exists; choose a new path for the demo warehouse.")
+    db_path = new_db_path or DB_PATH
+    logger.info("Initializing DuckDB warehouse at: %s", db_path)
+    conn = get_connection(db_path)
     try:
         init_schema(conn, SCHEMA_PATH)
         seed_database(conn)
@@ -275,4 +282,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 2:
+        sys.exit("Usage: python -m data.seed_data [NEW_DATABASE_PATH]")
+    try:
+        main(Path(sys.argv[1]) if len(sys.argv) == 2 else None)
+    except FileExistsError as exc:
+        sys.exit(str(exc))

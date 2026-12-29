@@ -5,6 +5,47 @@
 
 ---
 
+## Quick Demo
+
+From a checkout, with Python 3.10 or newer. No LLM, API key, or database server is needed.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install .
+
+demo="$(mktemp -d)/demo.duckdb"
+python -m data.seed_data "$demo"
+
+aegis-sql --db "$demo" -q "Show active MRR and total revenue for enterprise customers"
+aegis-sql --db "$demo" -q "How much do customers owe us?"
+aegis-sql --db "$demo" -q "MRR by customer tier and total revenue"
+aegis-sql --db "$demo" -q "Show active MRR by invoice status"
+```
+
+The first two are answered. The command also prints its log, join paths, and SQL.
+
+| Question | Answer |
+| :-- | :-- |
+| MRR and revenue for enterprise customers | `active_mrr` 5994.00, `total_revenue` 118815.00 |
+| How much do customers owe us? | `outstanding_amount` 695.00: the outstanding balance on open invoices, excluding uncollectible invoices |
+
+The last two are refused with exit status 1, because any number would be a guess or wrong:
+
+```
+✖ Cannot Answer Safely: It is unclear whether 'by customer tier' groups every
+metric; to group all of them, ask 'Show mrr and revenue by customer tier'.
+Otherwise, ask for each metric separately.
+
+✖ Cannot Answer Safely: The planned join through invoices can count rows of
+subscriptions more than once, so active_mrr would be wrong. Try fewer or
+different groupings.
+```
+
+The suggested wording works: `Show mrr and revenue by customer tier` returns both metrics for each tier. The second
+question fails because a subscription has many invoices, so its MRR would be added once per invoice (join fanout).
+
+---
+
 ## 1. System Overview
 
 Aegis-SQL is an enterprise-grade autonomous Semantic Copilot and Text-to-SQL engine engineered to eliminate LLM hallucinations in database querying. Production Text-to-SQL deployments fail primarily due to three failure modes:
@@ -129,9 +170,9 @@ The DuckDB operational warehouse schema models a real-world multi-tenant B2B Saa
 python3 -m venv .venv
 source .venv/bin/activate
 
-# Install dependencies
+# Install the package, the aegis-sql command, and the test dependencies
 pip install --upgrade pip
-pip install -e .
+pip install -e ".[dev]"
 ```
 
 ### 2. Seed the DuckDB Warehouse
@@ -156,19 +197,27 @@ Output:
 
 ### 3. Run the Test Suite
 
-Aegis-SQL includes a comprehensive test suite with 100% passing tests across unit, integration, and security boundaries:
-
 ```bash
-pytest tests/ -v
+python -m pytest
 ```
+
+CI (`.github/workflows/ci.yml`) runs the suite, both evaluations, and `scripts/smoke_cli.sh` on Linux with Python 3.10
+and 3.12, using the dependency versions pinned in `.github/constraints/`.
 
 ### 4. Execute the End-to-End CLI Engine
 
 Run analytical queries against the warehouse:
 
 ```bash
-python main.py --query "What is our active MRR broken down by customer tier?"
+aegis-sql --query "What is our active MRR broken down by customer tier?"
 ```
+
+The command works from any directory (`python main.py` is equivalent from the repo root). Without `--db` it uses the
+demo warehouse, seeding it on first use. A `--db` path that does not exist is an error; it is never seeded.
+
+The default warehouse is `data/warehouse.duckdb` inside the installed package, so its first use needs write access there.
+If the environment is read-only, create the demo database elsewhere, as in the Quick Demo, and pass `--db`:
+`python -m data.seed_data NEW_PATH` writes only to that path and refuses to overwrite an existing file.
 
 Sample CLI output:
 
@@ -182,22 +231,98 @@ SELECT
 FROM customers
 INNER JOIN subscriptions
   ON customers.id = subscriptions.customer_id
+INNER JOIN plans
+  ON subscriptions.plan_id = plans.id
 WHERE
   subscriptions.status = 'active'
 GROUP BY
   customers.tier
 ORDER BY
-  active_mrr DESC;
+  active_mrr DESC
 
 ✔ Database Results:
 ┏━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┓
 ┃ customer_tier ┃ active_mrr ┃
 ┡━━━━━━━━━━━━━━━╇━━━━━━━━━━━━┩
-│ enterprise    │   5,994.00 │
+│ enterprise    │    5994.00 │
+├───────────────┼────────────┤
 │ growth        │     756.00 │
-│ starter       │     186.00 │
+├───────────────┼────────────┤
+│ starter       │     137.00 │
 └───────────────┴────────────┘
 ```
+
+(Log lines, SQL line numbers, and the table title are omitted.)
+
+### 5. Supported Questions
+
+Questions are matched against phrases in `configs/semantic_catalog.yaml`; this is not general language understanding.
+Every word must be a catalog phrase, a tier filter, a qualifier, or known filler (`src/agent/guards.py`). Otherwise the engine refuses
+with a reason, returns no result, and the CLI exits with status 1.
+
+| Pattern | Example |
+| :-- | :-- |
+| One metric | `What is our total revenue?` |
+| Metric by one or more dimensions | `Show active MRR by customer tier and plan name` |
+| Metric for one customer tier | `Show active MRR for enterprise customers` |
+| Several metrics, as totals | `Show active MRR and churn rate` |
+| Several metrics, as totals for one customer tier | `Show active MRR and total revenue for enterprise customers` |
+| Several metrics by customer tier | `Show active MRR and total revenue by customer tier` |
+| Count, for count metrics only | `How many active customers do we have?` |
+
+Write dimensions after `by`, `per`, `across`, or `each`, in the singular form used in the catalog. A tier word always means
+the customer's tier, not the plan's; `growth` must be written `growth customers`, `growth accounts`, or `growth tier`.
+
+Some natural wordings map to the same requests. Each means exactly what the catalog metric computes:
+
+- `What percentage of subscriptions were canceled?` is the churn rate: canceled subscriptions out of all subscriptions.
+- `How much do customers owe us?` is the outstanding balance: open invoices only, not void or uncollectible ones.
+- `How much revenue have we collected?` is total revenue.
+- `current` and `currently` are accepted for MRR, outstanding balance, and active customers, which describe the state now.
+  `Current revenue` or `current churn` is refused because it implies a time period.
+- `along with`, `together with`, and `as well as` mean `and`. `plus` is refused because it could ask for a sum.
+
+A qualifier such as `current` or `collected` must fit every metric in the question; see `qualifiers` in the catalog.
+
+With several metrics, each is aggregated in its own subquery, with its own joins and filters, before the results are
+merged. A tier found by only one metric is kept. A tier filter applies to every metric, so introduce it with `for`, `in`,
+or `of`, and put it after the last metric or before the first. `Show active MRR for enterprise customers and total revenue`
+is refused because the filter could be meant for only one of them. Groupings follow the same placement rule:
+`MRR by customer tier and total revenue` is refused, with `MRR and total revenue by customer tier` as the fix.
+
+A sum or rate with no matching rows is `NULL`, not 0; a count with no matching rows is 0. When grouping, a group with no
+rows for a metric is left out, or shows `NULL` (counts included) if another metric in the question has that group.
+
+Refused for now:
+
+- Dates and periods, ranking and limits, growth and trends, comparisons (including two tiers), and other conditions.
+- Several metrics with any other grouping, or with a tier filter and a grouping together.
+- Unknown customer tiers, such as `platinum customers`.
+- Groupings whose join could count a metric's rows more than once, such as MRR by invoice status or active customers by
+  plan. Revenue, outstanding balance, or usage by a customer dimension *and* subscription status is also refused,
+  because the planner currently picks an unsafe join path for it.
+- Ambiguous column names such as `status`, and questions with no metric.
+
+### 6. Evaluate Question Interpretation
+
+```bash
+python -m evals.run                                    # fixed question set
+python -m evals.run --questions evals/phrasing.yaml    # natural wordings and near misses
+```
+
+Each command runs a fixed question set through the real pipeline on a temporary seeded database, with no network access,
+and counts correct, wrong, and refused outcomes. This is separate from the test suite; see `evals/README.md`.
+
+Results for this version, reported separately because the sets measure different things:
+
+| Question set | Answered correctly | Refused for the expected reason | Wrong or unexpected answers |
+| :-- | :-- | :-- | :-- |
+| `questions.yaml` (fixed, 88 questions) | 51 / 51 | 37 / 37 | 0 / 88 |
+| `phrasing.yaml` (80 questions) | 27 / 32 | 47 / 48 | 0 / 80 |
+
+The misses in `phrasing.yaml` are five clear questions that are refused, such as `What is our MRR right now?`, and one
+correct refusal that gives the wrong reason. Both sets are small and hand-written, so these are not accuracy estimates
+for real users.
 
 ---
 
@@ -214,7 +339,7 @@ aegis-sql/
 │   ├── __init__.py
 │   ├── schema.sql              # DuckDB DDL with relational constraints
 │   ├── seed_data.py            # Reproducible B2B SaaS dataset seeder
-│   └── warehouse.duckdb        # Seeded DuckDB database file
+│   └── warehouse.duckdb        # Created by the seeder; not committed
 ├── src/
 │   ├── __init__.py
 │   ├── exceptions.py           # Domain exception taxonomy
@@ -229,14 +354,30 @@ aegis-sql/
 │   ├── agent/                  # LangGraph Workflow Layer
 │   │   ├── __init__.py
 │   │   ├── state.py            # AegisState TypedDict definition
+│   │   ├── request.py          # Validated query request: metrics, groupings, tier filter
+│   │   ├── guards.py           # Refuses questions that cannot be answered exactly
 │   │   ├── nodes.py            # Resolver, Pathfinder, SQLGen, Validator, Sandbox
 │   │   └── pipeline.py         # StateGraph assembly & conditional compilation
 │   └── utils/                  # AST Sandboxing & Transpilation
 │       ├── __init__.py
 │       └── ast_parser.py       # SQLGlot AST validation & query sanitation
+├── .github/
+│   ├── workflows/ci.yml        # Tests, evaluations, and CLI smoke test on Linux
+│   └── constraints/            # Pinned dependency versions for each CI Python
+├── scripts/
+│   └── smoke_cli.sh            # Checks the installed command outside the checkout
+├── evals/                      # Offline evaluation of question interpretation
+│   ├── README.md               # Result categories and how to add questions
+│   ├── questions.yaml          # Questions with expected requests, rows, or refusal categories
+│   ├── phrasing.yaml           # Natural wordings and near misses, reported separately
+│   └── run.py                  # Evaluation command
 └── tests/
     ├── test_semantic_loader.py # Semantic catalog unit tests
     ├── test_schema_graph.py    # Topological join resolution tests
     ├── test_ast_parser.py      # AST sandbox & security boundary tests
-    └── test_pipeline_e2e.py    # End-to-end integration tests
+    ├── test_pipeline_e2e.py    # End-to-end integration tests
+    ├── test_evaluation.py      # Evaluation scoring and expected-value tests
+    ├── test_query_request.py   # Query request, parser, and planner tests
+    ├── test_exact_answers.py   # Exact-answer and refusal regression tests
+    └── test_cli.py             # CLI paths, exit codes, and missing databases
 ```

@@ -64,6 +64,21 @@ def test_reject_unauthorized_tables(validator: SQLGlotValidator) -> None:
 
 
 @pytest.mark.parametrize(
+    ("branch", "error"),
+    [
+        ("SELECT secret AS a FROM internal_passwords", "Unauthorized table access"),
+        ("SELECT read_csv('/etc/passwd') AS a", "forbidden function"),
+    ],
+)
+def test_checks_reach_into_stacked_subqueries(validator: SQLGlotValidator, branch: str, error: str) -> None:
+    """Verifies the subquery shape used for several metrics gets the same checks as a flat query."""
+    shape = "SELECT MAX(m.a) AS a FROM (SELECT SUM(mrr_amount) AS a FROM subscriptions UNION ALL {}) AS m"
+    validator.validate(shape.format("SELECT NULL AS a FROM invoices"))
+    with pytest.raises(ASTValidationError, match=error):
+        validator.validate(shape.format(branch))
+
+
+@pytest.mark.parametrize(
     "unsafe_func_query",
     [
         "SELECT read_csv('/etc/passwd');",
